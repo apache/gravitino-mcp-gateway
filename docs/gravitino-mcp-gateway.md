@@ -325,6 +325,17 @@ response, so admins can read them. Arguments whose names look like secrets, such
 characters are kept as their first 1,000, with the original's size and SHA-256. The gateway deletes
 calls older than `AUDIT_RETENTION_DAYS`, 90 days by default.
 
+`GET /api/v1/audit/analytics/summary` gives a period's calls, success rate, average duration and most
+used servers and tools; an admin also sees who made the calls.
+`GET /api/v1/audit/analytics/usage?group_by=user|server|tool` lists the same period's calls, errors,
+error rate and latency for each group, ordered by calls and capped by `limit`, 100 by default. Its
+p50 and p95 durations come from the latest 5,000 calls of the period, because the databases the
+gateway supports have no percentile function in common; `percentile_sample` reports how many calls
+they cover. As with the log, each person sees their own calls and an admin sees everyone's. An admin
+can list the grants no one has used lately with
+`GET /api/v1/audit/analytics/unused-grants?days=30`: each entry gives its `granted_at` and its last
+call, or none.
+
 ## Service accounts
 
 Workloads on GKE, GCE or EKS call MCP servers through the gateway with their platform's identity

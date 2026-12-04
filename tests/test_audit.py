@@ -24,11 +24,13 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from mcp_gateway.models import AuditLog, User
+from mcp_gateway.models import AuditLog, MCPUserPermission, User
 
 LOGS = "/api/v1/audit/logs"
 CSV_EXPORT = "/api/v1/audit/logs/export/csv"
 SUMMARY = "/api/v1/audit/analytics/summary"
+USAGE = "/api/v1/audit/analytics/usage"
+UNUSED_GRANTS = "/api/v1/audit/analytics/unused-grants"
 
 
 def _user(db, username):
@@ -480,3 +482,209 @@ def test_the_summary_names_its_period(client, regular_user, as_user, params, lab
     as_user(regular_user)
 
     assert client.get(SUMMARY, params=params).json()["period"] == label
+
+
+# --------------------------------------------------------------------------
+# The usage report
+# --------------------------------------------------------------------------
+
+
+def _usage_report(client, params):
+    resp = client.get(USAGE, params=params)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _usage_rows(client, params):
+    return _usage_report(client, params)["rows"]
+
+
+def _usage_counts(rows):
+    return [(row["key"], row["calls"], row["errors"]) for row in rows]
+
+
+@pytest.mark.parametrize(
+    "group_by, expected",
+    [
+        ("user", [("testuser", 2, 1), ("adminuser", 1, 0)]),
+        ("server", [("trino", 2, 1), ("hive", 1, 0)]),
+        ("tool", [("execute_query", 2, 1), ("list_tables", 1, 0)]),
+    ],
+)
+def test_the_usage_report_counts_and_groups_the_calls(
+    client, db_session, regular_user, admin_user, as_user, group_by, expected
+):
+    _log(db_session, regular_user)
+    _log(db_session, regular_user, status="error")
+    _log(db_session, admin_user, service="hive", tool_name="list_tables")
+    as_user(admin_user)
+
+    assert _usage_counts(_usage_rows(client, {"group_by": group_by})) == expected
+
+
+@pytest.mark.parametrize(
+    "group_by, own_key",
+    [("user", "testuser"), ("server", "trino"), ("tool", "execute_query")],
+)
+def test_a_person_sees_only_their_own_calls_in_the_usage_report(
+    client, db_session, regular_user, admin_user, as_user, group_by, own_key
+):
+    _log(db_session, regular_user)
+    _log(db_session, admin_user, service="hive", tool_name="list_tables")
+    as_user(regular_user)
+
+    rows = _usage_rows(client, {"group_by": group_by})
+
+    assert [(row["key"], row["calls"]) for row in rows] == [(own_key, 1)]
+
+
+def test_the_usage_report_counts_errors_and_their_rate(
+    client, db_session, regular_user, as_user
+):
+    _log(db_session, regular_user)
+    _log(db_session, regular_user, status="error")
+    as_user(regular_user)
+
+    row = _usage_rows(client, {"group_by": "server"})[0]
+
+    assert (row["calls"], row["errors"], row["error_rate"]) == (2, 1, 50.0)
+
+
+def test_the_usage_report_takes_the_percentiles_from_a_sample(
+    client, db_session, regular_user, as_user
+):
+    for duration_ms in (10, 20, 30, 40, 50):
+        _log(db_session, regular_user, duration_ms=duration_ms)
+    as_user(regular_user)
+
+    body = _usage_report(client, {"group_by": "server"})
+    row = body["rows"][0]
+
+    assert row["average_duration_ms"] == 30.0
+    assert (row["p50_duration_ms"], row["p95_duration_ms"]) == (30, 50)
+    assert body["percentile_sample"] == {"rows": 5, "limit": 5000}
+
+
+def test_a_group_without_durations_reports_no_percentile(
+    client, db_session, regular_user, as_user
+):
+    _log(db_session, regular_user, duration_ms=None, status="error")
+    as_user(regular_user)
+
+    row = _usage_rows(client, {"group_by": "server"})[0]
+
+    assert row["calls"] == 1
+    assert row["p50_duration_ms"] is None
+    assert row["p95_duration_ms"] is None
+
+
+@pytest.mark.parametrize(
+    "params, label",
+    [
+        ({}, "7 days"),
+        ({"days": 3}, "3 days"),
+        ({"hours": 6}, "6 hours"),
+        ({"minutes": 15}, "15 minutes"),
+    ],
+)
+def test_the_usage_report_names_its_period(
+    client, regular_user, as_user, params, label
+):
+    as_user(regular_user)
+
+    body = _usage_report(client, {"group_by": "user", **params})
+
+    assert body["period"] == label
+
+
+def test_the_usage_report_keeps_to_its_period(
+    client, db_session, regular_user, as_user
+):
+    now = datetime.utcnow()
+    _log(db_session, regular_user, service="stale", created_at=now - timedelta(days=5))
+    _log(db_session, regular_user, service="fresh", created_at=now)
+    as_user(regular_user)
+
+    rows = _usage_rows(client, {"group_by": "server", "days": 1})
+
+    assert [row["key"] for row in rows] == ["fresh"]
+
+
+def test_the_usage_report_lists_the_most_used_groups_only(
+    client, db_session, regular_user, as_user
+):
+    _log(db_session, regular_user, service="busy")
+    _log(db_session, regular_user, service="busy")
+    _log(db_session, regular_user, service="quiet")
+    as_user(regular_user)
+
+    rows = _usage_rows(client, {"group_by": "server", "limit": 1})
+
+    assert [row["key"] for row in rows] == ["busy"]
+
+
+def test_the_usage_report_refuses_an_unknown_grouping(client, regular_user, as_user):
+    as_user(regular_user)
+
+    assert client.get(USAGE, params={"group_by": "day"}).status_code == 422
+
+
+# --------------------------------------------------------------------------
+# The unused grants
+# --------------------------------------------------------------------------
+
+
+def _grant(db_session, giver, user, mcp):
+    permission = MCPUserPermission(user_id=user.id, mcp_id=mcp.id, granted_by=giver.id)
+    db_session.add(permission)
+    db_session.commit()
+    return permission
+
+
+def test_only_an_admin_reads_the_unused_grants(client, regular_user, as_user):
+    as_user(regular_user)
+
+    assert client.get(UNUSED_GRANTS).status_code == 403
+
+
+def test_the_unused_grants_lists_a_grant_that_was_never_used(
+    client, db_session, admin_user, as_user, mcp_entry
+):
+    idle = _user(db_session, "idle")
+    _grant(db_session, admin_user, idle, mcp_entry)
+    as_user(admin_user)
+
+    body = client.get(UNUSED_GRANTS, params={"days": 30}).json()
+
+    assert body["days"] == 30
+    assert [(grant["username"], grant["service_id"]) for grant in body["grants"]] == [
+        ("idle", "trino")
+    ]
+    assert body["grants"][0]["last_call_at"] is None
+
+
+def test_a_grant_used_within_the_window_is_not_unused(
+    client, db_session, admin_user, as_user, mcp_entry
+):
+    active = _user(db_session, "active")
+    _grant(db_session, admin_user, active, mcp_entry)
+    _log(db_session, active)
+    as_user(admin_user)
+
+    assert client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"] == []
+
+
+def test_a_grant_last_used_before_the_window_is_unused(
+    client, db_session, admin_user, as_user, mcp_entry
+):
+    quiet = _user(db_session, "quiet")
+    _grant(db_session, admin_user, quiet, mcp_entry)
+    old = datetime.utcnow() - timedelta(days=40)
+    _log(db_session, quiet, created_at=old)
+    as_user(admin_user)
+
+    grants = client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"]
+
+    assert [(grant["username"], grant["last_call_at"]) for grant in grants] == [
+        ("quiet", old.isoformat())
+    ]
