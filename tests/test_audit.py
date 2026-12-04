@@ -20,7 +20,7 @@ export and the summary, and whose calls each lets the caller read."""
 
 import csv
 import io
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -54,6 +54,12 @@ def _log(db, user, **fields):
     db.add(entry)
     db.commit()
     return entry
+
+
+def _with_offset(value, hours):
+    """The naive UTC value as an ISO-8601 string that carries a UTC offset."""
+    aware = value.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone(timedelta(hours=hours))).isoformat()
 
 
 def _listed_services(client, params=None):
@@ -272,6 +278,28 @@ def test_every_endpoint_keeps_to_a_date_range(
     window = {
         "start_date": (now - timedelta(hours=1)).isoformat(),
         "end_date": (now - timedelta(minutes=10)).isoformat(),
+    }
+
+    assert SERVICES_FROM[endpoint](client, window) == ["within"]
+
+
+@pytest.mark.parametrize("endpoint", SERVICES_FROM)
+def test_a_date_range_with_an_offset_bounds_the_same_instants(
+    client, db_session, regular_user, as_user, endpoint
+):
+    """An offset in the range is applied instead of being read as UTC."""
+    now = datetime.utcnow()
+    for service, minutes_ago in (("before", 180), ("within", 30), ("after", 0)):
+        _log(
+            db_session,
+            regular_user,
+            service=service,
+            created_at=now - timedelta(minutes=minutes_ago),
+        )
+    as_user(regular_user)
+    window = {
+        "start_date": _with_offset(now - timedelta(hours=1), 5),
+        "end_date": _with_offset(now - timedelta(minutes=10), -8),
     }
 
     assert SERVICES_FROM[endpoint](client, window) == ["within"]

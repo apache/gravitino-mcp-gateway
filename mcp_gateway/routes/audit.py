@@ -25,7 +25,7 @@ Audit Log and Analytics API Routes
 import csv
 import io
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -93,6 +93,17 @@ def _period_start(
     return None
 
 
+def _naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """The value the way ``AuditLog.created_at`` stores it: naive UTC.
+
+    A caller may send an offset, which the column comparison would drop, so it
+    is applied here. A value without an offset is read as UTC, as before.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _filtered_logs(
     db: Session,
     pinned_user_id: Optional[int],
@@ -123,9 +134,9 @@ def _filtered_logs(
     if status:
         query = query.filter(AuditLog.status == status)
     if start_date:
-        query = query.filter(AuditLog.created_at >= start_date)
+        query = query.filter(AuditLog.created_at >= _naive_utc(start_date))
     if end_date:
-        query = query.filter(AuditLog.created_at <= end_date)
+        query = query.filter(AuditLog.created_at <= _naive_utc(end_date))
     return query
 
 
