@@ -277,6 +277,43 @@ def test_every_endpoint_keeps_to_a_date_range(
     assert SERVICES_FROM[endpoint](client, window) == ["within"]
 
 
+@pytest.mark.parametrize("endpoint", SERVICES_FROM)
+def test_a_date_range_with_an_offset_bounds_the_same_instants(
+    client, db_session, regular_user, as_user, endpoint
+):
+    """Both ends of the range are inclusive after conversion to UTC."""
+    for service, created_at in (
+        ("before", datetime(2025, 1, 1, 7, 59, 59)),
+        ("at-start", datetime(2025, 1, 1, 8)),
+        ("at-end", datetime(2025, 1, 1, 9)),
+        ("after", datetime(2025, 1, 1, 9, 0, 1)),
+    ):
+        _log(db_session, regular_user, service=service, created_at=created_at)
+    as_user(regular_user)
+    window = {
+        "start_date": "2025-01-01T16:00:00+08:00",
+        "end_date": "2025-01-01T01:00:00-08:00",
+    }
+
+    assert SERVICES_FROM[endpoint](client, window) == ["at-end", "at-start"]
+
+
+@pytest.mark.parametrize("endpoint", [LOGS, CSV_EXPORT, SUMMARY])
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"start_date": "0001-01-01T00:00:00+01:00"},
+        {"end_date": "9999-12-31T23:59:59-01:00"},
+    ],
+)
+def test_a_date_bound_out_of_range_in_utc_is_refused(
+    client, regular_user, as_user, endpoint, window
+):
+    as_user(regular_user)
+
+    assert client.get(endpoint, params=window).status_code == 400
+
+
 @pytest.mark.parametrize(
     "window, stale_age",
     [
