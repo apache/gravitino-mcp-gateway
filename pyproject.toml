@@ -41,6 +41,8 @@ dependencies = [
     "fastapi>=0.132.0,<1",
     "httpx>=0.27.0,<1",
     "jinja2>=3.1.6,<4",
+    # PostgreSQL's other drivers, psycopg and psycopg2, are LGPL, which ASF releases can't use.
+    "pg8000>=1.31.5,<2",
     "prometheus-client>=0.21.1,<1",
     # 7.x fails on current FastAPI ('_IncludedRouter' object has no attribute 'path').
     "prometheus-fastapi-instrumentator>=8.1.0,<9",
@@ -109,6 +111,7 @@ asyncio_mode = "auto"
 pythonpath = ["."]
 markers = [
     "integration: marks tests as integration tests (require live backends/DB)",
+    "orphans: marks tests of rows whose parent is gone, which only SQLite allows",
 ]
 
 [tool.coverage.run]

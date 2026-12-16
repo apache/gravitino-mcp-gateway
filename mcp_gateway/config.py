@@ -94,17 +94,18 @@ class Settings(BaseSettings):
     # Gravitino's web UI. "*" is for development only.
     CORS_ALLOWED_ORIGINS: str = "*"
 
-    # SQLite, or MySQL: "mysql+pymysql://user:password@host:3306/database".
+    # SQLite, MySQL: "mysql+pymysql://user:password@host:3306/database",
+    # or PostgreSQL: "postgresql://user:password@host:5432/database".
     DATABASE_URL: str = "sqlite:///./mcp_gateway.db"
-    # TLS for MySQL, as in MySQL's --ssl-mode: PREFERRED uses TLS when the server
+    # TLS for MySQL and PostgreSQL, as in MySQL's --ssl-mode: PREFERRED uses TLS when the server
     # offers it. REQUIRED does not check the server certificate.
     DATABASE_SSL_MODE: Literal[
         "DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"
     ] = "REQUIRED"
     # CA bundle for VERIFY_CA and VERIFY_IDENTITY; the system CAs are used when unset.
     DATABASE_SSL_CA: Optional[str] = None
-    # MySQL connections each replica keeps open, and how many more it may open
-    # when busy. MySQL allows 151 connections by default.
+    # MySQL or PostgreSQL connections each replica keeps open, and how many more
+    # it may open when busy. By default MySQL allows 151 and PostgreSQL 100.
     DATABASE_POOL_SIZE: int = Field(10, ge=1)
     DATABASE_MAX_OVERFLOW: int = Field(10, ge=0)
 

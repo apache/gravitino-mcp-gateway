@@ -83,6 +83,44 @@ jobs:
       - name: Unit tests
         run: uv run pytest -m "not integration"
 
+  postgresql:
+    name: Unit tests on PostgreSQL ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and newest versions that Gravitino supports for its own store.
+        version: ["12", "16"]
+    services:
+      postgresql:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install "uv==${UV_VERSION}"
+      - name: Install dependencies
+        run: uv sync --locked --all-extras
+      - name: Unit tests
+        env:
+          MCP_GATEWAY_TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+          # The service's image has no certificate.
+          DATABASE_SSL_MODE: DISABLED
+        run: uv run pytest -m "not integration"
+
   integration:
     name: Integration tests
     runs-on: ubuntu-latest

@@ -43,7 +43,7 @@ calls each server with a credential that server accepts, and audits the calls.
 │  Audit            one row per call, Prometheus metrics                     │
 └──────────────┬────────────────────────────────────────┬────────────────────┘
                │                                        │
-       SQLite or MySQL                          MCP servers
+  SQLite, MySQL or PostgreSQL                   MCP servers
        (users, tokens, registry,                (Gravitino's MCP server,
         approvals, audit)                        any Streamable HTTP server)
 ```
@@ -143,8 +143,8 @@ see their own. Prometheus metrics are served at `/metrics`.
 
 ## Storage
 
-The gateway uses SQLAlchemy with SQLite (the default) or MySQL. Tables are
-created at startup:
+The gateway uses SQLAlchemy with SQLite (the default), MySQL or PostgreSQL.
+Tables are created at startup:
 
 | Table | Holds |
 |---|---|
@@ -170,6 +170,6 @@ created at startup:
 `docker build -f docker/Dockerfile .` builds the gateway's image. It
 keeps its state in the database, except upstream MCP sessions and the refresh
 locks, which each process holds in memory. To run more than one replica, point
-them at the same MySQL database and give them the same `JWT_SECRET_KEY`,
+them at the same MySQL or PostgreSQL database and give them the same `JWT_SECRET_KEY`,
 encryption key and RSA key. `ENVIRONMENT=production` refuses settings that are
 only safe for development.

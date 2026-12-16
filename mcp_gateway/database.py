@@ -20,12 +20,16 @@ Database configuration and session management
 """
 
 import ssl
-from typing import Optional
+from typing import Any, Optional
 
-from sqlalchemy import create_engine
+from sqlalchemy import URL, Engine, create_engine, event, make_url, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
+
+# Held while a replica creates the tables in PostgreSQL. Any fixed number does.
+_CREATE_TABLES_LOCK = 4703913276504197
 
 
 def _with_utf8mb4(url: str) -> str:
@@ -36,29 +40,108 @@ def _with_utf8mb4(url: str) -> str:
     return url if charset_param in url else f"{url}&{charset_param}"
 
 
-def _mysql_tls_args(ssl_mode: str, ca_file: Optional[str]) -> dict:
-    """PyMySQL connect arguments for a MySQL --ssl-mode value."""
-    if ssl_mode == "DISABLED":
-        return {"ssl_disabled": True}
-    if ssl_mode == "PREFERRED":
-        return {}
+def _tls_context(ssl_mode: str, ca_file: Optional[str]) -> ssl.SSLContext:
+    """The TLS settings of REQUIRED, VERIFY_CA or VERIFY_IDENTITY."""
     context = ssl.create_default_context(cafile=ca_file)
     if ssl_mode == "REQUIRED":
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     elif ssl_mode == "VERIFY_CA":
         context.check_hostname = False
-    return {"ssl": context}
+    return context
 
 
-# Configure connection args based on database type
-connect_args = {}
-pool_config = {"pool_pre_ping": True, "echo": False}  # Disable SQLAlchemy query logging
+def _mysql_tls_args(ssl_mode: str, ca_file: Optional[str]) -> dict:
+    """PyMySQL connect arguments for a DATABASE_SSL_MODE."""
+    if ssl_mode == "DISABLED":
+        return {"ssl_disabled": True}
+    if ssl_mode == "PREFERRED":
+        return {}
+    return {"ssl": _tls_context(ssl_mode, ca_file)}
 
-if "sqlite" in settings.DATABASE_URL:
-    connect_args = {"check_same_thread": False}
-elif "mysql" in settings.DATABASE_URL:
-    pool_config.update(
+
+def _postgresql_tls_args(ssl_mode: str, ca_file: Optional[str]) -> dict:
+    """pg8000 connect arguments for a DATABASE_SSL_MODE."""
+    if ssl_mode == "DISABLED":
+        return {"ssl_context": False}
+    if ssl_mode == "PREFERRED":
+        # pg8000 then uses TLS if the server offers it, and plain text otherwise.
+        return {"ssl_context": None}
+    return {"ssl_context": _tls_context(ssl_mode, ca_file)}
+
+
+def _postgresql_url(url: URL) -> URL:
+    """``url`` with the gateway's PostgreSQL driver, pg8000.
+
+    The better-known drivers, psycopg and psycopg2, are under the LGPL, which
+    the ASF does not allow in a release.
+    """
+    if url.drivername == "postgresql":
+        return url.set(drivername="postgresql+pg8000")
+    if url.drivername != "postgresql+pg8000":
+        raise ValueError(
+            "DATABASE_URL must start with postgresql:// or postgresql+pg8000://, "
+            f"not {url.drivername}://"
+        )
+    return url
+
+
+def _storable(value: Any) -> Any:
+    """``value`` without the characters that PostgreSQL text cannot hold.
+
+    They are NUL and lone surrogates. Callers can send both, for example in a
+    tool name; each becomes U+FFFD, the replacement character. ``value`` can be
+    a statement's parameters, or the parameters of many.
+    """
+    if isinstance(value, (list, tuple)):
+        return type(value)(map(_storable, value))
+    if not isinstance(value, str):
+        return value
+    return (
+        value.replace("\0", "\ufffd")
+        .encode("utf-16", "surrogatepass")
+        .decode("utf-16", "replace")
+    )
+
+
+def _store_any_text(_conn, _cursor, statement, parameters, *_):
+    """Make every text parameter one that PostgreSQL accepts."""
+    return statement, _storable(parameters)
+
+
+def _handle_pg8000_error(context) -> Optional[Exception]:
+    """Keep broken connections out of the pool, and name constraint errors.
+
+    When pg8000 itself fails during a statement, it leaves the server's replies
+    unread, and the connection's next statements would read them as their own.
+    Only an error that the server reported leaves the connection usable.
+
+    pg8000 raises IntegrityError for a duplicate only; the other constraints'
+    errors become one here, as they are with MySQL.
+    """
+    error = context.original_exception
+    details = error.args[0] if error.args else None
+    sqlstate = details.get("C", "") if isinstance(details, dict) else ""
+    if not sqlstate and not context.is_disconnect:
+        context.is_disconnect = True
+        context.invalidate_pool_on_disconnect = False
+    if sqlstate.startswith("23") and not isinstance(
+        context.sqlalchemy_exception, IntegrityError
+    ):
+        return IntegrityError(context.statement, context.parameters, error)
+    return None
+
+
+def create_database_engine(database_url: str) -> Engine:
+    """An engine for a DATABASE_URL, with the pool and TLS settings it needs."""
+    url = make_url(database_url)
+    backend = url.get_backend_name()
+    # SQLAlchemy's query logging stays off.
+    options = {"pool_pre_ping": True, "echo": False}
+    if backend == "sqlite":
+        return create_engine(url, connect_args={"check_same_thread": False}, **options)
+
+    options.update(
         {
             "pool_size": settings.DATABASE_POOL_SIZE,
             "max_overflow": settings.DATABASE_MAX_OVERFLOW,
@@ -67,20 +150,28 @@ elif "mysql" in settings.DATABASE_URL:
             "pool_timeout": 30,
         }
     )
-    connect_args = {
-        "charset": "utf8mb4",
-        **_mysql_tls_args(settings.DATABASE_SSL_MODE, settings.DATABASE_SSL_CA),
-    }
+    tls = (settings.DATABASE_SSL_MODE, settings.DATABASE_SSL_CA)
+    if backend in ("mysql", "mariadb"):
+        return create_engine(
+            _with_utf8mb4(database_url),
+            connect_args={"charset": "utf8mb4", **_mysql_tls_args(*tls)},
+            **options,
+        )
+    if backend == "postgresql":
+        postgresql = create_engine(
+            _postgresql_url(url),
+            connect_args=_postgresql_tls_args(*tls),
+            **options,
+        )
+        event.listen(postgresql, "before_cursor_execute", _store_any_text, retval=True)
+        event.listen(postgresql, "handle_error", _handle_pg8000_error, retval=True)
+        return postgresql
+    raise ValueError(
+        f"DATABASE_URL must name a SQLite, MySQL or PostgreSQL database, not {backend}"
+    )
 
-# Create SQLAlchemy engine with utf8mb4 for MySQL
-if "mysql" in settings.DATABASE_URL:
-    engine = create_engine(
-        _with_utf8mb4(settings.DATABASE_URL), connect_args=connect_args, **pool_config
-    )
-else:
-    engine = create_engine(
-        settings.DATABASE_URL, connect_args=connect_args, **pool_config
-    )
+
+engine = create_database_engine(settings.DATABASE_URL)
 
 # Create session factory
 # expire_on_commit=False keeps loaded attributes available after commit
@@ -103,6 +194,21 @@ class Base(DeclarativeBase):  # pylint: disable=too-few-public-methods
     """
 
     __table_args__ = MYSQL_TABLE_OPTIONS
+
+
+def create_tables(bind: Engine) -> None:
+    """Create the tables that don't exist yet.
+
+    In PostgreSQL, replicas that start together would fail on each other's
+    half-created tables, so one creates them while the others wait.
+    """
+    with bind.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(:lock)"),
+                {"lock": _CREATE_TABLES_LOCK},
+            )
+        Base.metadata.create_all(bind=connection)
 
 
 def get_db():

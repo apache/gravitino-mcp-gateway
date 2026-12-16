@@ -127,7 +127,8 @@ browsers accept only over HTTPS and, in recent Chrome and Firefox, on
 production refuses it.
 
 The gateway uses SQLite (`./mcp_gateway.db`) unless `DATABASE_URL` points
-elsewhere, for example `mysql+pymysql://user:password@host:3306/mcp_gateway`.
+elsewhere, for example `mysql+pymysql://user:password@host:3306/mcp_gateway` or
+`postgresql://user:password@host:5432/mcp_gateway`.
 Tables are created at startup.
 
 The token encryption key can also come from a file (`TOKEN_ENCRYPTION_KEY_FILE`)
@@ -218,6 +219,14 @@ and forwarding secrets to MCP servers.
 ```bash
 uv sync --all-extras
 uv run pytest -m "not integration"
+```
+
+The unit tests use SQLite. To run them on PostgreSQL, name an empty database,
+whose tables they empty and drop:
+
+```bash
+MCP_GATEWAY_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test \
+  DATABASE_SSL_MODE=PREFERRED uv run pytest -m "not integration"
 ```
 
 Tests marked `integration` need running services and are excluded above.
