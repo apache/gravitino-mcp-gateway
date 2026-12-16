@@ -117,7 +117,7 @@ The main settings are:
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
 | `MCP_FORWARD_HEADERS` | Headers of the caller's that the gateway passes on to MCP servers, such as an API key a server needs. Comma-separated. Headers the gateway sets itself, such as `Authorization` and `Cookie`, can't be listed. |
 | `AUDIT_LOG_RESPONSES`, `AUDIT_RETENTION_DAYS` | Whether the audit log keeps responses, off by default, and how many days it keeps calls, 90 by default; 0 keeps them for ever. |
-| `AUDIT_LOG_DIR`, `AUDIT_LOG_FILE_DAYS` | Directory where the gateway also writes the audit log to files, none by default, and how many days it keeps them, 365 by default; 0 keeps them for ever. See [Keep the audit log in files](#keep-the-audit-log-in-files). |
+| `AUDIT_LOG_DIR`, `AUDIT_LOG_FILE_DAYS` | Directory where the gateway also writes the audit log to files, none by default, and how many days it keeps them, 90 by default; 0 keeps them for ever. See [Keep the audit log in files](#keep-the-audit-log-in-files). |
 | `HOST`, `PORT` | Where the gateway listens, `0.0.0.0` and `8000` by default. |
 | `MAX_REQUEST_BYTES` | The largest request body the gateway reads, 10 MiB by default. |
 | `ENVIRONMENT` | `production`, which the Docker image sets, turns on the checks in [In production](#in-production). |
@@ -338,7 +338,7 @@ happens, as one line of JSON:
 - There is one file a day, in UTC, for each gateway: `mcp_audit_<date>_<host name>.jsonl`. Replicas can
   share a directory.
 - Files from before yesterday are compressed to `.jsonl.gz`. Files older than `AUDIT_LOG_FILE_DAYS`,
-  365 days by default, are deleted.
+  90 days by default, are deleted.
 - The fields are those of the audit log, with the same redaction. `response_data` is `null` unless
   `AUDIT_LOG_RESPONSES` is on.
 - A call is written even when the database can't record it. An admin's change is written once the

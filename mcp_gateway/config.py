@@ -226,7 +226,7 @@ class Settings(BaseSettings):
     # in one file a day. Empty writes no files.
     AUDIT_LOG_DIR: str = ""
     # Days those files are kept; 0 keeps them for ever.
-    AUDIT_LOG_FILE_DAYS: int = Field(365, ge=0)
+    AUDIT_LOG_FILE_DAYS: int = Field(90, ge=0)
     # Days the database keeps a call; 0 keeps them for ever.
     AUDIT_RETENTION_DAYS: int = Field(90, ge=0)
 
