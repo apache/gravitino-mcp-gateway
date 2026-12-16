@@ -129,8 +129,8 @@ admins' changes to servers and service accounts as `admin`, and tool calls whose
 client left as `cancelled`. Arguments with secret-looking names are redacted,
 and arguments or responses longer than 10,000 characters keep a
 1,000-character preview and the original's SHA-256. A background task deletes
-calls older than `AUDIT_RETENTION_DAYS`. With `AUDIT_LOG_STDOUT`, each record
-also goes to standard output as a line of JSON. Admins see all calls, and other users
+calls older than `AUDIT_RETENTION_DAYS`. With `AUDIT_LOG_DIR`, each record
+also goes to a file of JSON lines, one a day, kept for `AUDIT_LOG_FILE_DAYS`. Admins see all calls, and other users
 see their own. Prometheus metrics are served at `/metrics`.
 
 ### Optional parts

@@ -222,10 +222,12 @@ class Settings(BaseSettings):
     # Whether the audit log keeps each call's response. Gateway admins, who with
     # GRAVITINO_URI include Gravitino's service admins, can read the audit log.
     AUDIT_LOG_RESPONSES: bool = False
-    # Also write each audit record to standard output, as a line of JSON, for a
-    # log collector.
-    AUDIT_LOG_STDOUT: bool = False
-    # Days the audit log keeps a call; 0 keeps them for ever.
+    # Directory where the gateway also writes each audit record, as a line of JSON,
+    # in one file a day. Empty writes no files.
+    AUDIT_LOG_DIR: str = ""
+    # Days those files are kept; 0 keeps them for ever.
+    AUDIT_LOG_FILE_DAYS: int = Field(365, ge=0)
+    # Days the database keeps a call; 0 keeps them for ever.
     AUDIT_RETENTION_DAYS: int = Field(90, ge=0)
 
     # Seconds a tool call may take, such as a long query.

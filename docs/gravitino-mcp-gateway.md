@@ -117,7 +117,7 @@ The main settings are:
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
 | `MCP_FORWARD_HEADERS` | Headers of the caller's that the gateway passes on to MCP servers, such as an API key a server needs. Comma-separated. Headers the gateway sets itself, such as `Authorization` and `Cookie`, can't be listed. |
 | `AUDIT_LOG_RESPONSES`, `AUDIT_RETENTION_DAYS` | Whether the audit log keeps responses, off by default, and how many days it keeps calls, 90 by default; 0 keeps them for ever. |
-| `AUDIT_LOG_STDOUT` | `true` also writes each audit record to standard output as JSON. See [Send the audit log to a SIEM](#send-the-audit-log-to-a-siem). |
+| `AUDIT_LOG_DIR`, `AUDIT_LOG_FILE_DAYS` | Directory where the gateway also writes the audit log to files, none by default, and how many days it keeps them, 365 by default; 0 keeps them for ever. See [Keep the audit log in files](#keep-the-audit-log-in-files). |
 | `HOST`, `PORT` | Where the gateway listens, `0.0.0.0` and `8000` by default. |
 | `MAX_REQUEST_BYTES` | The largest request body the gateway reads, 10 MiB by default. |
 | `ENVIRONMENT` | `production`, which the Docker image sets, turns on the checks in [In production](#in-production). |
@@ -326,24 +326,31 @@ response, so admins can read them. Arguments whose names look like secrets, such
 characters are kept as their first 1,000, with the original's size and SHA-256. The gateway deletes
 calls older than `AUDIT_RETENTION_DAYS`, 90 days by default.
 
-### Send the audit log to a SIEM
+### Keep the audit log in files
 
-With `AUDIT_LOG_STDOUT=true`, the gateway also writes each record to standard output as it happens,
-as one line of JSON, for a log collector such as Fluent Bit to forward:
+With `AUDIT_LOG_DIR` set, the gateway also writes each record to a file in that directory as it
+happens, as one line of JSON:
 
 ```json
 {"event": "mcp_audit", "event_id": "0b0e7c1e-6a0f-4c0b-9a55-0c1c2c9f6f0e", "user_id": 7, "username": "alice@example.com", "service": "gravitino", "tool_name": "list_of_tables", "method": "tools/call", "request_params": {"catalog_name": "sales"}, "request_headers": null, "response_data": null, "status": "success", "error_message": null, "duration_ms": 41, "ip_address": "10.0.0.12", "user_agent": "claude-code", "created_at": "2026-12-16T22:15:03.412345Z"}
 ```
 
+- There is one file a day, in UTC, for each gateway: `mcp_audit_<date>_<host name>.jsonl`. Replicas can
+  share a directory.
+- Files from before yesterday are compressed to `.jsonl.gz`. Files older than `AUDIT_LOG_FILE_DAYS`,
+  365 days by default, are deleted.
 - The fields are those of the audit log, with the same redaction. `response_data` is `null` unless
   `AUDIT_LOG_RESPONSES` is on.
-- `event_id` is unique, so a SIEM can discard an event that a collector sends twice.
-- The gateway's other logs go to standard error. Where a collector reads both, as in Kubernetes,
-  select the lines whose `event` is `mcp_audit`.
 - A call is written even when the database can't record it. An admin's change is written once the
   database has saved it.
+- The gateway doesn't start if it can't write to the directory. If writing fails later, as when the
+  disk is full, calls still work and the gateway logs an error for each record it couldn't write.
 
-Once events are kept elsewhere, a lower `AUDIT_RETENTION_DAYS` keeps the database small.
+Put the directory on storage that outlives the gateway, such as a persistent volume in Kubernetes. In
+the Docker image, the gateway runs as user 1000. To send the records to a SIEM, have its agent read
+`*.jsonl`; `event_id` is unique, so the SIEM can discard a record it gets twice.
+
+With the history in files, a lower `AUDIT_RETENTION_DAYS` keeps the database small.
 
 ## Service accounts
 
