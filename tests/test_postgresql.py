@@ -20,6 +20,7 @@
 The ones that need a server run when MCP_GATEWAY_TEST_DATABASE_URL names one.
 """
 
+import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -207,6 +208,15 @@ def test_replicas_that_start_together_all_start(db_engine):
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 0
     for replica in replicas:
         replica.dispose()
+
+
+@needs_server
+def test_a_long_statement_is_sent_without_delay(db_engine):
+    """Nagle's algorithm would add 40 ms to each call with long arguments."""
+    with db_engine.connect() as connection:
+        # pylint: disable-next=protected-access
+        sock = connection.connection.dbapi_connection._usock
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
 
 
 @needs_server

@@ -19,6 +19,7 @@
 Database configuration and session management
 """
 
+import socket
 import ssl
 from typing import Any, Optional
 
@@ -109,6 +110,17 @@ def _store_any_text(_conn, _cursor, statement, parameters, *_):
     return statement, _storable(parameters)
 
 
+def _send_without_delay(dbapi_connection, _record) -> None:
+    """Turn off Nagle's algorithm, which pg8000 leaves on.
+
+    pg8000 sends a long statement in more than one piece, and the last piece
+    would then wait about 40 ms for the server to acknowledge the others.
+    """
+    connection = dbapi_connection._usock  # pylint: disable=protected-access
+    if connection.family in (socket.AF_INET, socket.AF_INET6):
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 def _handle_pg8000_error(context) -> Optional[Exception]:
     """Keep broken connections out of the pool, and name constraint errors.
 
@@ -163,6 +175,7 @@ def create_database_engine(database_url: str) -> Engine:
             connect_args=_postgresql_tls_args(*tls),
             **options,
         )
+        event.listen(postgresql, "connect", _send_without_delay)
         event.listen(postgresql, "before_cursor_execute", _store_any_text, retval=True)
         event.listen(postgresql, "handle_error", _handle_pg8000_error, retval=True)
         return postgresql
