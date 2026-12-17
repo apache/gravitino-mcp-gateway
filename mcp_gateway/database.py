@@ -19,6 +19,7 @@
 Database configuration and session management
 """
 
+import json
 import socket
 import ssl
 from typing import Any, Optional
@@ -28,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
+from .json_safe import json_safe, text_safe
 
 # Held while a replica creates the tables in PostgreSQL. Any fixed number does.
 _CREATE_TABLES_LOCK = 4703913276504197
@@ -98,11 +100,12 @@ def _storable(value: Any) -> Any:
         return type(value)(map(_storable, value))
     if not isinstance(value, str):
         return value
-    return (
-        value.replace("\0", "\ufffd")
-        .encode("utf-16", "surrogatepass")
-        .decode("utf-16", "replace")
-    )
+    return text_safe(value.replace("\0", "\ufffd"))
+
+
+def _to_json(value: Any) -> str:
+    """The text of a JSON column, which the API must be able to send again."""
+    return json.dumps(json_safe(value), allow_nan=False)
 
 
 def _store_any_text(_conn, _cursor, statement, parameters, *_):
@@ -149,7 +152,7 @@ def create_database_engine(database_url: str) -> Engine:
     url = make_url(database_url)
     backend = url.get_backend_name()
     # SQLAlchemy's query logging stays off.
-    options = {"pool_pre_ping": True, "echo": False}
+    options = {"pool_pre_ping": True, "echo": False, "json_serializer": _to_json}
     if backend == "sqlite":
         return create_engine(url, connect_args={"check_same_thread": False}, **options)
 
@@ -213,10 +216,14 @@ def create_tables(bind: Engine) -> None:
     """Create the tables that don't exist yet.
 
     In PostgreSQL, replicas that start together would fail on each other's
-    half-created tables, so one creates them while the others wait.
+    half-created tables, so one creates them while the others wait. Whatever the
+    database's default isolation, those then see the tables that the first made.
     """
+    postgresql = bind.dialect.name == "postgresql"
+    if postgresql:
+        bind = bind.execution_options(isolation_level="READ COMMITTED")
     with bind.begin() as connection:
-        if connection.dialect.name == "postgresql":
+        if postgresql:
             connection.execute(
                 text("SELECT pg_advisory_xact_lock(:lock)"),
                 {"lock": _CREATE_TABLES_LOCK},

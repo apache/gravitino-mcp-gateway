@@ -22,6 +22,7 @@ The ones that need a server run when MCP_GATEWAY_TEST_DATABASE_URL names one.
 
 import socket
 import ssl
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -100,22 +101,32 @@ def test_tls_follows_the_mode():
 @needs_server
 @pytest.mark.parametrize("character", ["\0", LONE_SURROGATE])
 async def test_a_call_with_text_postgresql_cannot_hold_is_still_audited(
-    db_session, regular_user, character
+    client, db_session, admin_user, as_user, character
 ):
-    """A caller must not be able to keep a call out of the audit log."""
+    """A caller must not be able to keep a call out of the audit log, or break it."""
     await AuditLogger.log_tool_call(
         db_session,
-        regular_user,
+        admin_user,
         "trino",
         f"query{character}",
         "tools/call",
-        request_params={"sql": f"select{character}", "café": "\N{BEER MUG}"},
+        request_params={
+            "sql": [{f"a{character}": f"select{character}"}, float("inf")],
+            "café": "\N{BEER MUG}",
+        },
     )
 
     db_session.expire_all()
     row = db_session.query(AuditLog).one()
     assert row.tool_name == "query�"
     assert row.request_params["café"] == "\N{BEER MUG}"
+
+    as_user(admin_user)
+    logs = client.get("/api/v1/audit/logs")
+    detail = client.get(f"/api/v1/audit/logs/{row.id}")
+    assert (logs.status_code, detail.status_code) == (200, 200)
+    assert logs.json()["total"] == 1
+    assert detail.json()["request_params"]["sql"][1] == "Infinity"
 
 
 @needs_server
@@ -208,6 +219,39 @@ def test_replicas_that_start_together_all_start(db_engine):
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 0
     for replica in replicas:
         replica.dispose()
+
+
+@needs_server
+def test_a_replica_sees_the_tables_that_another_made_while_it_waited(db_engine):
+    """Also in a database where a transaction keeps the view it starts with."""
+    Base.metadata.drop_all(bind=db_engine)
+    name = db_engine.url.database
+    isolation = f'ALTER DATABASE "{name}" %s default_transaction_isolation'
+    with db_engine.begin() as connection:
+        connection.execute(text(isolation % "SET" + " = 'repeatable read'"))
+    waiting = text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+    first, second = (create_database_engine(TEST_DATABASE_URL) for _ in range(2))
+    try:
+        with ThreadPoolExecutor(1) as pool, first.begin() as connection:
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(:lock)"),
+                # pylint: disable-next=protected-access
+                {"lock": database._CREATE_TABLES_LOCK},
+            )
+            replica = pool.submit(create_tables, second)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with db_engine.connect() as observer:
+                    if observer.execute(waiting).scalar():
+                        break
+            Base.metadata.create_all(bind=connection)
+            connection.commit()
+            replica.result(timeout=10)
+    finally:
+        with db_engine.begin() as connection:
+            connection.execute(text(isolation % "RESET"))
+        first.dispose()
+        second.dispose()
 
 
 @needs_server
