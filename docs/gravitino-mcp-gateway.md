@@ -336,16 +336,17 @@ happens, as one line of JSON:
 ```
 
 - There is one file a day, in UTC, for each gateway process:
-  `mcp_audit_<date>_<host name>_<process ID>.jsonl`. Replicas can share a directory.
+  `mcp_audit_<date>_<host name>_<process ID>_<random ID>.jsonl`. Replicas can share a directory.
 - Files from before yesterday are compressed to `.jsonl.gz`. Files older than `AUDIT_LOG_FILE_DAYS`,
   90 days by default, are deleted.
 - The fields are those of the audit log, with the same redaction. `response_data` is `null` unless
   `AUDIT_LOG_RESPONSES` is on.
 - Each line is standard JSON. A number that JSON can't hold is written as the text `"Infinity"`,
-  `"-Infinity"` or `"NaN"`, and half of a character as `U+FFFD`.
+  `"-Infinity"` or `"NaN"`, and half of a character as `U+FFFD`. If that
+  gives two fields the same name, the second gets a number, such as ` (2)`.
 - A call is written even when the database can't record it. An admin's change is written once the
   database has saved it.
-- The gateway doesn't start if it can't write to the directory. If writing fails later, as when the
+- The gateway doesn't start if it can't write to the directory, or if the disk is full. If writing fails later, as when the
   disk is full, calls still work and the gateway logs an error for each record it couldn't write.
 
 Put the directory on storage that outlives the gateway, such as a persistent volume in Kubernetes. In

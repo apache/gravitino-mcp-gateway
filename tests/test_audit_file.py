@@ -17,6 +17,7 @@
 
 """The audit log as files of JSON lines (mcp_gateway.audit_file)."""
 
+import errno
 import gzip
 import json
 import os
@@ -150,6 +151,16 @@ async def test_a_number_too_large_for_json_is_written_as_text(
     assert '"limit": ["Infinity"]' in json.dumps(event["request_params"])
 
 
+async def test_fields_whose_names_become_the_same_are_both_written(
+    db_session, regular_user, directory
+):
+    params = {"label\ufffd": "one", "label\ud800": "two"}
+    await _call(db_session, regular_user, request_params=params)
+
+    (event,) = _events(directory)
+    assert event["request_params"] == {"label\ufffd": "one", "label\ufffd (2)": "two"}
+
+
 async def test_a_refused_call_is_written(db_session, regular_user, directory):
     await log_refusal(
         db_session,
@@ -202,12 +213,17 @@ async def test_a_day_has_a_file_for_each_process(db_session, regular_user, direc
     with patch.object(os, "getpid", return_value=0):
         await _call(db_session, regular_user)
 
+    with patch.object(audit_file, "_INSTANCE_ID", "replica"):
+        await _call(db_session, regular_user)
+
     day = db_session.query(AuditLog).first().created_at.date()
     host, pid = socket.gethostname(), os.getpid()
+    own = audit_file._INSTANCE_ID  # pylint: disable=protected-access
     assert {p.name: len(p.read_text().splitlines()) for p in directory.iterdir()} == {
-        f"mcp_audit_{day}_{host}_{pid}.jsonl": 2,
-        f"mcp_audit_{day}_other_{pid}.jsonl": 1,
-        f"mcp_audit_{day}_{host}_0.jsonl": 1,
+        f"mcp_audit_{day}_{host}_{pid}_{own}.jsonl": 2,
+        f"mcp_audit_{day}_other_{pid}_{own}.jsonl": 1,
+        f"mcp_audit_{day}_{host}_0_{own}.jsonl": 1,
+        f"mcp_audit_{day}_{host}_{pid}_replica.jsonl": 1,
     }
 
 
@@ -311,16 +327,36 @@ def test_a_file_that_cannot_be_tidied_does_not_stop_the_others(directory, monkey
     monkeypatch.setattr(settings, "AUDIT_LOG_FILE_DAYS", 30)
     bad_date = directory / "mcp_audit_0000-00-00_gw.jsonl"
     bad_date.touch()
-    past = _day_file(directory, 5)
-    expired = directory / past.name.replace("_gw", "_z").replace(
-        past.name[10:20], str(datetime.utcnow().date() - timedelta(days=31))
-    )
-    expired.touch()
+    expired, stuck, later = (_day_file(directory, days) for days in (31, 5, 4))
+    copy = shutil.copyfileobj
 
-    with patch("shutil.copyfileobj", side_effect=OSError):
+    def fail_for_one(source, target):
+        if source.name == str(stuck):
+            raise OSError
+        copy(source, target)
+
+    with patch("shutil.copyfileobj", side_effect=fail_for_one):
         audit_file.tidy()
 
-    assert set(directory.iterdir()) == {bad_date, past}
+    # Files are tidied in this order, and each comes after one that failed.
+    assert bad_date < expired < stuck < later
+    assert set(directory.iterdir()) == {
+        bad_date,
+        stuck,
+        later.with_name(later.name + ".gz"),
+    }
+
+
+def test_what_a_killed_gateway_left_behind_is_deleted_after_a_day(directory):
+    old, new = directory / ".mcp_audit_old", directory / ".mcp_audit_new"
+    old.touch()
+    new.touch()
+    two_days_ago = (datetime.now() - timedelta(days=2)).timestamp()
+    os.utime(old, (two_days_ago, two_days_ago))
+
+    audit_file.tidy()
+
+    assert list(directory.iterdir()) == [new]
 
 
 def test_the_directory_is_created_at_startup(directory, monkeypatch):
@@ -329,6 +365,7 @@ def test_the_directory_is_created_at_startup(directory, monkeypatch):
     audit_file.check_directory()
 
     assert (directory / "a" / "b").is_dir()
+    assert not list((directory / "a" / "b").iterdir())
 
 
 def test_startup_fails_when_the_directory_cannot_be_used(directory, monkeypatch):
@@ -338,6 +375,16 @@ def test_startup_fails_when_the_directory_cannot_be_used(directory, monkeypatch)
 
     with pytest.raises(RuntimeError, match="AUDIT_LOG_DIR"):
         audit_file.check_directory()
+
+
+@pytest.mark.parametrize("call", ["builtins.open", "os.fsync"])
+def test_startup_fails_when_the_disk_is_full(directory, call):
+    full = OSError(errno.ENOSPC, "No space left on device")
+    with patch(call, side_effect=full):
+        with pytest.raises(RuntimeError, match="No space left"):
+            audit_file.check_directory()
+
+    assert not list(directory.iterdir())
 
 
 def test_nothing_is_checked_or_tidied_without_a_directory(monkeypatch):

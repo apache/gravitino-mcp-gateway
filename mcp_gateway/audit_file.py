@@ -21,9 +21,9 @@ The audit log as files of JSON lines, one file a day, in AUDIT_LOG_DIR.
 Off unless AUDIT_LOG_DIR is set. A line holds what the audit_logs row does, and
 is written even when the database can't take the row.
 
-Each gateway process writes files of its own, named after its host and process
-ID, so that replicas can share a directory. A file is never renamed while it is
-written to.
+Each gateway process writes files of its own, named after its host, its process ID
+and a random ID, so that replicas can share a directory. A file is never renamed
+while it is written to.
 """
 
 import gzip
@@ -35,6 +35,7 @@ import shutil
 import socket
 import stat
 import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -52,7 +53,12 @@ logger = logging.getLogger(__name__)
 _PENDING = "mcp_gateway_audit_file"
 # Requests write from several threads, and a file has one writer at a time.
 _WRITE_LOCK = threading.Lock()
+# Containers can have the same host name and process ID, so those don't tell
+# replicas apart. The process ID does tell forked workers apart.
+_INSTANCE_ID = uuid.uuid4().hex[:12]
 _FILE_NAME = re.compile(r"mcp_audit_(\d{4}-\d{2}-\d{2})_.+\.jsonl(\.gz)?")
+# Files that are deleted once they have served, unless the gateway is killed first.
+_TEMPORARY_PREFIX = ".mcp_audit_"
 
 
 def check_directory() -> None:
@@ -60,14 +66,22 @@ def check_directory() -> None:
     if not settings.AUDIT_LOG_DIR:
         return
     directory = Path(settings.AUDIT_LOG_DIR)
+    probe = directory / f"{_TEMPORARY_PREFIX}probe.{uuid.uuid4()}"
     try:
         directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+        # Permission isn't enough: the volume can be full or over quota, which
+        # some file systems report only once the data is flushed.
+        try:
+            with open(probe, "xb") as file:
+                file.write(bytes(4096))
+                file.flush()
+                os.fsync(file.fileno())
+        finally:
+            probe.unlink(missing_ok=True)
     except OSError as error:
         raise RuntimeError(
-            f"AUDIT_LOG_DIR {directory} can't be created: {error}"
+            f"AUDIT_LOG_DIR {directory} can't be written to: {error}"
         ) from error
-    if not os.access(directory, os.W_OK | os.X_OK):
-        raise RuntimeError(f"AUDIT_LOG_DIR {directory} is not writable")
 
 
 def _line(audit_log: AuditLog) -> str:
@@ -108,7 +122,7 @@ def write(audit_log: AuditLog) -> None:
     if not settings.AUDIT_LOG_DIR:
         return
     try:
-        writer = f"{socket.gethostname()}_{os.getpid()}"
+        writer = f"{socket.gethostname()}_{os.getpid()}_{_INSTANCE_ID}"
         name = f"mcp_audit_{audit_log.created_at:%Y-%m-%d}_{writer}.jsonl"
         _append(Path(settings.AUDIT_LOG_DIR) / name, (_line(audit_log) + "\n").encode())
     except Exception:  # pylint: disable=broad-exception-caught
@@ -149,7 +163,12 @@ def _compress(path: Path) -> None:
 
 
 def _tidy_file(path: Path, today: date) -> None:
-    """Compress or delete ``path``, if it is an audit file and old enough."""
+    """Compress or delete ``path``, if it is the gateway's and old enough."""
+    if path.name.startswith(_TEMPORARY_PREFIX):
+        # Another replica may be writing to a newer one.
+        if time.time() - path.stat().st_mtime > timedelta(days=1).total_seconds():
+            path.unlink(missing_ok=True)
+        return
     name = _FILE_NAME.fullmatch(path.name)
     if not name:
         return
