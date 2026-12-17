@@ -31,7 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from . import VERSION
+from . import VERSION, audit_file
 from .body_limit import BodySizeLimitMiddleware
 from .catalog_defaults import register_gravitino_mcp
 from .config import settings
@@ -92,6 +92,7 @@ logger.info(
 async def lifespan(_app: FastAPI):
     """Application lifespan handler (replaces deprecated @app.on_event)."""
     logger.info("MCP Gateway server ready - http://%s:%s", settings.HOST, settings.PORT)
+    audit_file.check_directory()
     with SessionLocal() as db:
         register_gravitino_mcp(db)
     slack_task: asyncio.Task | None = None

@@ -25,11 +25,13 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
+from . import audit_file
 from .config import settings
 from .metrics import metric_method, record_tool_call
 from .models import AuditLog, User
@@ -202,8 +204,11 @@ class AuditLogger:
             duration_ms=duration_ms,
             ip_address=_fit("ip_address", ip_address),
             user_agent=_fit("user_agent", user_agent),
+            created_at=datetime.utcnow(),
         )
 
+        # Before the row, so that a database failure doesn't lose the record.
+        audit_file.write(audit_log)
         db.add(audit_log)
         db.commit()
         return audit_log
@@ -337,22 +342,21 @@ def record_admin_change(  # pylint: disable=too-many-arguments
 
     ``changes`` are the fields the admin set; secrets among them are redacted.
     """
-    db.add(
-        AuditLog(
-            user_id=admin.id,
-            username=admin.username,
-            service=_fit("service", service),
-            tool_name=_fit("tool_name", action),
-            method="admin",
-            request_params=_bounded(_redacted(changes)),
-            status="success",
-            duration_ms=0,
-            ip_address=_fit(
-                "ip_address", request.client.host if request.client else None
-            ),
-            user_agent=_fit("user_agent", request.headers.get("user-agent")),
-        )
+    audit_log = AuditLog(
+        user_id=admin.id,
+        username=admin.username,
+        service=_fit("service", service),
+        tool_name=_fit("tool_name", action),
+        method="admin",
+        request_params=_bounded(_redacted(changes)),
+        status="success",
+        duration_ms=0,
+        ip_address=_fit("ip_address", request.client.host if request.client else None),
+        user_agent=_fit("user_agent", request.headers.get("user-agent")),
+        created_at=datetime.utcnow(),
     )
+    db.add(audit_log)
+    audit_file.write_on_commit(db, audit_log)
 
 
 async def _record(db: Session, **fields) -> None:
