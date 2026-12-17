@@ -18,12 +18,33 @@
 """Values from callers and MCP servers as JSON that any parser accepts."""
 
 import math
+from collections import Counter
 from typing import Any
 
 
 def text_safe(value: str) -> str:
     """``value`` with U+FFFD in place of lone surrogates, which UTF-8 can't hold."""
     return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _safe_dict(value: dict) -> dict:
+    """``value`` with safe keys and values, and as many of them as before.
+
+    Different keys can become the same one, such as "a\\ud800" and "a\\ud801". A
+    changed key that is already taken gets a number: "a\ufffd (2)".
+    """
+    safe = {}
+    taken = set(value)
+    repeats = Counter()
+    for key, item in value.items():
+        name = changed = json_safe(key)
+        if changed != key:
+            while name in taken:
+                repeats[changed] += 1
+                name = f"{changed} ({repeats[changed] + 1})"
+            taken.add(name)
+        safe[name] = json_safe(item)
+    return safe
 
 
 def json_safe(value: Any) -> Any:
@@ -34,7 +55,7 @@ def json_safe(value: Any) -> Any:
     "-Infinity" or "NaN".
     """
     if isinstance(value, dict):
-        return {json_safe(key): json_safe(item) for key, item in value.items()}
+        return _safe_dict(value)
     if isinstance(value, (list, tuple)):
         return [json_safe(item) for item in value]
     if isinstance(value, str):

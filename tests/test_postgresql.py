@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from mcp_gateway import database
@@ -113,6 +113,8 @@ async def test_a_call_with_text_postgresql_cannot_hold_is_still_audited(
         request_params={
             "sql": [{f"a{character}": f"select{character}"}, float("inf")],
             "café": "\N{BEER MUG}",
+            "a\ufffd": 1,
+            "a\ud800": 2,
         },
     )
 
@@ -120,6 +122,9 @@ async def test_a_call_with_text_postgresql_cannot_hold_is_still_audited(
     row = db_session.query(AuditLog).one()
     assert row.tool_name == "query�"
     assert row.request_params["café"] == "\N{BEER MUG}"
+
+    assert row.request_params["a\ufffd"] == 1
+    assert row.request_params["a\ufffd (2)"] == 2
 
     as_user(admin_user)
     logs = client.get("/api/v1/audit/logs")
@@ -221,16 +226,21 @@ def test_replicas_that_start_together_all_start(db_engine):
         replica.dispose()
 
 
+def _default_to_repeatable_read(dbapi_connection, _record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("SET default_transaction_isolation = 'repeatable read'")
+    cursor.close()
+    dbapi_connection.commit()
+
+
 @needs_server
 def test_a_replica_sees_the_tables_that_another_made_while_it_waited(db_engine):
     """Also in a database where a transaction keeps the view it starts with."""
     Base.metadata.drop_all(bind=db_engine)
-    name = db_engine.url.database
-    isolation = f'ALTER DATABASE "{name}" %s default_transaction_isolation'
-    with db_engine.begin() as connection:
-        connection.execute(text(isolation % "SET" + " = 'repeatable read'"))
     waiting = text("SELECT count(*) FROM pg_locks WHERE NOT granted")
     first, second = (create_database_engine(TEST_DATABASE_URL) for _ in range(2))
+    # For this replica's connections only, so that the database keeps its setting.
+    event.listen(second, "connect", _default_to_repeatable_read)
     try:
         with ThreadPoolExecutor(1) as pool, first.begin() as connection:
             connection.execute(
@@ -248,8 +258,6 @@ def test_a_replica_sees_the_tables_that_another_made_while_it_waited(db_engine):
             connection.commit()
             replica.result(timeout=10)
     finally:
-        with db_engine.begin() as connection:
-            connection.execute(text(isolation % "RESET"))
         first.dispose()
         second.dispose()
 
