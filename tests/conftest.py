@@ -17,7 +17,8 @@
 
 """
 Shared pytest fixtures for MCP Gateway test suite.
-Uses an in-memory SQLite database so tests are fully isolated.
+Uses an in-memory SQLite database so tests are fully isolated, or the empty
+PostgreSQL database that MCP_GATEWAY_TEST_DATABASE_URL names.
 """
 
 import asyncio
@@ -81,13 +82,20 @@ for _name in (
 # The app reads its settings at import time, so these imports follow the env setup.
 # pylint: disable=wrong-import-position
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from mcp_gateway import main
 from mcp_gateway.config import settings
-from mcp_gateway.database import Base, SessionLocal, engine, get_db
+from mcp_gateway.database import (
+    Base,
+    SessionLocal,
+    create_database_engine,
+    create_tables,
+    engine,
+    get_db,
+)
 from mcp_gateway.main import app
 from mcp_gateway.models import MCPCatalog, MCPUserPermission, User
 from mcp_gateway.oauth_auth import get_user_from_bearer_token
@@ -95,6 +103,36 @@ from mcp_gateway.oauth_auth import get_user_from_bearer_token
 # ---------------------------------------------------------------------------
 # Database helpers
 # ---------------------------------------------------------------------------
+
+TEST_DATABASE_URL = os.environ.get("MCP_GATEWAY_TEST_DATABASE_URL")
+
+
+def pytest_collection_modifyitems(items):
+    """Skip the tests that a database with foreign keys enforced can't run."""
+    if TEST_DATABASE_URL:
+        for item in items:
+            if item.get_closest_marker("orphans"):
+                item.add_marker(pytest.mark.skip(reason="needs SQLite"))
+
+
+@pytest.fixture(scope="session", name="_server_engine")
+def fixture_server_engine():
+    """The engine of MCP_GATEWAY_TEST_DATABASE_URL, or None to test on SQLite."""
+    if not TEST_DATABASE_URL:
+        yield None
+        return
+    server_engine = create_database_engine(TEST_DATABASE_URL)
+    create_tables(server_engine)
+    yield server_engine
+    Base.metadata.drop_all(bind=server_engine)
+    server_engine.dispose()
+
+
+def _empty_tables(server_engine) -> None:
+    """Delete every row, and start the IDs at 1 again, as in a new database."""
+    tables = ", ".join(table.name for table in Base.metadata.sorted_tables)
+    with server_engine.begin() as connection:
+        connection.execute(text(f"TRUNCATE {tables} RESTART IDENTITY"))
 
 
 @pytest.fixture(autouse=True, name="_no_real_claude_cli")
@@ -119,9 +157,10 @@ def fixture_no_upstream_sessions(monkeypatch):
 
 
 @pytest.fixture(scope="function", name="db_engine")
-def fixture_db_engine():
+def fixture_db_engine(_server_engine):
     """
-    Create a fresh in-memory SQLite engine for each test.
+    Create a fresh in-memory SQLite engine for each test, or empty the tables
+    of the test server's database.
 
     StaticPool is required for sqlite:///:memory: so that
     *all* connection checkouts from the pool reuse the same
@@ -129,6 +168,12 @@ def fixture_db_engine():
     connection back to the pool; on the next checkout SQLAlchemy
     might open a brand-new :memory: DB that has no tables at all.
     """
+    if _server_engine is not None:
+        _empty_tables(_server_engine)
+        SessionLocal.configure(bind=_server_engine)
+        yield _server_engine
+        SessionLocal.configure(bind=engine)
+        return
     test_engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},

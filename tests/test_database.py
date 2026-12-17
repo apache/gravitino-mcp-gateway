@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Tests for how mcp_gateway.database connects to MySQL."""
+"""Tests for how mcp_gateway.database connects to MySQL and PostgreSQL."""
 
 import datetime
 import ssl

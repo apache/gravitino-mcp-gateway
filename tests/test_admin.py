@@ -154,6 +154,7 @@ def test_creation_rejects_an_identity_already_claimed_by_another_account(
     assert db_session.query(User).filter(User.username == "svc-other").count() == 0
 
 
+@pytest.mark.orphans
 def test_a_claimed_identity_is_reported_by_id_when_its_owner_is_gone(
     client, as_admin, db_session, service_account
 ):

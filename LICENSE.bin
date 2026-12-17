@@ -261,6 +261,7 @@
    annotated-doc
    annotated-types
    anyio
+   asn1crypto
    attrs
    azure-core
    azure-identity
@@ -290,6 +291,7 @@
    MIT No Attribution license.
 
    cffi
+   scramp
 
    This product bundles various third-party components under the
    BSD 3-Clause license.
@@ -301,6 +303,7 @@
    isodate
    jinja2
    markupsafe
+   pg8000
    protobuf
    psutil
    pycparser

@@ -175,6 +175,7 @@ def test_my_requests_shows_only_mine_with_their_reviewer(
     ]
 
 
+@pytest.mark.orphans
 def test_my_permissions_shows_only_mine_for_servers_that_still_exist(
     client, db_session, regular_user, as_user
 ):
@@ -245,6 +246,7 @@ def test_admin_all_filters_by_server_and_status(
     assert [item["justification"] for item in body["items"]] == ["this one"]
 
 
+@pytest.mark.orphans
 def test_admin_all_reports_unknown_user_for_orphaned_request(
     client, db_session, regular_user, admin_user, as_user
 ):
