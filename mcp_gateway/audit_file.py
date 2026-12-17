@@ -21,8 +21,9 @@ The audit log as files of JSON lines, one file a day, in AUDIT_LOG_DIR.
 Off unless AUDIT_LOG_DIR is set. A line holds what the audit_logs row does, and
 is written even when the database can't take the row.
 
-Each gateway writes files of its own, named after its host, so that replicas can
-share a directory. A file is never renamed while it is written to.
+Each gateway process writes files of its own, named after its host and process
+ID, so that replicas can share a directory. A file is never renamed while it is
+written to.
 """
 
 import gzip
@@ -32,6 +33,8 @@ import os
 import re
 import shutil
 import socket
+import stat
+import threading
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -40,12 +43,15 @@ from sqlalchemy import event, inspect
 from sqlalchemy.orm import Session
 
 from .config import settings
+from .json_safe import json_safe
 from .models import AuditLog
 
 logger = logging.getLogger(__name__)
 
 # Admin changes that a session has yet to commit.
 _PENDING = "mcp_gateway_audit_file"
+# Requests write from several threads, and a file has one writer at a time.
+_WRITE_LOCK = threading.Lock()
 _FILE_NAME = re.compile(r"mcp_audit_(\d{4}-\d{2}-\d{2})_.+\.jsonl(\.gz)?")
 
 
@@ -74,20 +80,24 @@ def _line(audit_log: AuditLog) -> str:
     }
     # Stored times are UTC without saying so.
     fields["created_at"] = fields["created_at"].isoformat() + "Z"
-    return json.dumps({"event": "mcp_audit", "event_id": str(uuid.uuid4()), **fields})
+    return json.dumps(
+        {"event": "mcp_audit", "event_id": str(uuid.uuid4()), **json_safe(fields)},
+        allow_nan=False,
+    )
 
 
 def _append(path: Path, line: bytes) -> None:
     """Add ``line`` to ``path`` whole, or raise and leave the file as it was."""
-    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
-    try:
-        size = os.fstat(descriptor).st_size
-        if os.write(descriptor, line) != len(line):
-            # The next line would otherwise join the part that was written.
-            os.ftruncate(descriptor, size)
-            raise OSError(f"No space left for {path}")
-    finally:
-        os.close(descriptor)
+    with _WRITE_LOCK:
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        try:
+            size = os.fstat(descriptor).st_size
+            if os.write(descriptor, line) != len(line):
+                # The next line would otherwise join the part that was written.
+                os.ftruncate(descriptor, size)
+                raise OSError(f"No space left for {path}")
+        finally:
+            os.close(descriptor)
 
 
 def write(audit_log: AuditLog) -> None:
@@ -98,7 +108,8 @@ def write(audit_log: AuditLog) -> None:
     if not settings.AUDIT_LOG_DIR:
         return
     try:
-        name = f"mcp_audit_{audit_log.created_at:%Y-%m-%d}_{socket.gethostname()}.jsonl"
+        writer = f"{socket.gethostname()}_{os.getpid()}"
+        name = f"mcp_audit_{audit_log.created_at:%Y-%m-%d}_{writer}.jsonl"
         _append(Path(settings.AUDIT_LOG_DIR) / name, (_line(audit_log) + "\n").encode())
     except Exception:  # pylint: disable=broad-exception-caught
         logger.exception("Failed to write an audit record to AUDIT_LOG_DIR")
@@ -124,13 +135,32 @@ def _compress(path: Path) -> None:
     """Replace ``path`` with ``path``.gz, which appears only once it is whole."""
     partial = path.with_name(f".{path.name}.{uuid.uuid4()}")
     try:
-        with open(path, "rb") as source, gzip.open(partial, "wb") as target:
-            shutil.copyfileobj(source, target)
-        partial.chmod(0o640)
+        with open(path, "rb") as source:
+            # Never readable by more users than the original.
+            mode = stat.S_IMODE(os.fstat(source.fileno()).st_mode)
+            descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(descriptor, "wb") as target:
+                with gzip.GzipFile(path.name, "wb", fileobj=target) as compressed:
+                    shutil.copyfileobj(source, compressed)
         os.replace(partial, path.with_name(path.name + ".gz"))
         path.unlink(missing_ok=True)
     finally:
         partial.unlink(missing_ok=True)
+
+
+def _tidy_file(path: Path, today: date) -> None:
+    """Compress or delete ``path``, if it is an audit file and old enough."""
+    name = _FILE_NAME.fullmatch(path.name)
+    if not name:
+        return
+    age = today - date.fromisoformat(name[1])
+    if settings.AUDIT_LOG_FILE_DAYS and age.days > settings.AUDIT_LOG_FILE_DAYS:
+        path.unlink(missing_ok=True)
+    elif age > timedelta(days=1) and not name[2]:
+        try:
+            _compress(path)
+        except FileNotFoundError:
+            pass  # Another replica has just compressed it.
 
 
 def tidy() -> None:
@@ -142,17 +172,13 @@ def tidy() -> None:
         return
     today = datetime.utcnow().date()
     try:
-        for path in sorted(Path(settings.AUDIT_LOG_DIR).iterdir()):
-            name = _FILE_NAME.fullmatch(path.name)
-            if not name:
-                continue
-            age = today - date.fromisoformat(name[1])
-            if settings.AUDIT_LOG_FILE_DAYS and age.days > settings.AUDIT_LOG_FILE_DAYS:
-                path.unlink(missing_ok=True)
-            elif age > timedelta(days=1) and not name[2]:
-                try:
-                    _compress(path)
-                except FileNotFoundError:
-                    pass  # Another replica has just compressed it.
-    except Exception:  # pylint: disable=broad-exception-caught
-        logger.exception("Failed to tidy AUDIT_LOG_DIR")
+        paths = sorted(Path(settings.AUDIT_LOG_DIR).iterdir())
+    except OSError:
+        logger.exception("Failed to list AUDIT_LOG_DIR")
+        return
+    for path in paths:
+        # One bad file must not keep the others for ever.
+        try:
+            _tidy_file(path, today)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Failed to tidy %s in AUDIT_LOG_DIR", path.name)

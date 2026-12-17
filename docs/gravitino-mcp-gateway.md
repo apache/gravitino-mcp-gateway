@@ -335,12 +335,14 @@ happens, as one line of JSON:
 {"event": "mcp_audit", "event_id": "0b0e7c1e-6a0f-4c0b-9a55-0c1c2c9f6f0e", "user_id": 7, "username": "alice@example.com", "service": "gravitino", "tool_name": "list_of_tables", "method": "tools/call", "request_params": {"catalog_name": "sales"}, "request_headers": null, "response_data": null, "status": "success", "error_message": null, "duration_ms": 41, "ip_address": "10.0.0.12", "user_agent": "claude-code", "created_at": "2026-12-16T22:15:03.412345Z"}
 ```
 
-- There is one file a day, in UTC, for each gateway: `mcp_audit_<date>_<host name>.jsonl`. Replicas can
-  share a directory.
+- There is one file a day, in UTC, for each gateway process:
+  `mcp_audit_<date>_<host name>_<process ID>.jsonl`. Replicas can share a directory.
 - Files from before yesterday are compressed to `.jsonl.gz`. Files older than `AUDIT_LOG_FILE_DAYS`,
   90 days by default, are deleted.
 - The fields are those of the audit log, with the same redaction. `response_data` is `null` unless
   `AUDIT_LOG_RESPONSES` is on.
+- Each line is standard JSON. A number that JSON can't hold is written as the text `"Infinity"`,
+  `"-Infinity"` or `"NaN"`, and half of a character as `U+FFFD`.
 - A call is written even when the database can't record it. An admin's change is written once the
   database has saved it.
 - The gateway doesn't start if it can't write to the directory. If writing fails later, as when the

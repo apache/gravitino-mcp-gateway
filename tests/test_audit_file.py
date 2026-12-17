@@ -20,7 +20,9 @@
 import gzip
 import json
 import os
+import shutil
 import socket
+import threading
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -41,9 +43,9 @@ def fixture_directory(monkeypatch, tmp_path):
 
 
 def _events(directory) -> list:
-    """Every line in the directory's files, each of which must be JSON."""
+    """Every line in the directory's files, each of which must be standard JSON."""
     return [
-        json.loads(line)
+        json.loads(line, parse_constant=pytest.fail)
         for path in sorted(directory.iterdir())
         for line in path.read_text(encoding="utf-8").split("\n")[:-1]
     ]
@@ -123,12 +125,29 @@ async def test_secrets_are_redacted_and_responses_left_out(
 async def test_text_from_a_caller_stays_on_one_line_of_valid_json(
     db_session, regular_user, directory
 ):
-    """A forged record, quotes and characters that UTF-8 can't hold."""
+    """A forged record, quotes and a character that UTF-8 can't hold."""
     text = 'x\n{"event": "mcp_audit"}\r\u2028 password=a\\"b \ud800'
     await _call(db_session, regular_user, request_params={"sql": text})
 
     (event,) = _events(directory)
-    assert event["request_params"] == {"sql": text}
+    assert event["request_params"] == {"sql": text.replace("\ud800", "\ufffd")}
+
+
+async def test_a_number_too_large_for_json_is_written_as_text(
+    db_session, regular_user, directory
+):
+    await log_refusal(
+        db_session,
+        regular_user,
+        "trino",
+        "tools/call",
+        json.loads('{"name": "query", "arguments": {"limit": [1e400]}}'),
+        make_starlette_request(),
+        "No access",
+    )
+
+    (event,) = _events(directory)
+    assert '"limit": ["Infinity"]' in json.dumps(event["request_params"])
 
 
 async def test_a_refused_call_is_written(db_session, regular_user, directory):
@@ -175,16 +194,20 @@ async def test_every_event_has_its_own_id(db_session, regular_user, directory):
     assert len({event["event_id"] for event in _events(directory)}) == 3
 
 
-async def test_a_day_has_a_file_for_each_host(db_session, regular_user, directory):
+async def test_a_day_has_a_file_for_each_process(db_session, regular_user, directory):
     await _call(db_session, regular_user)
     await _call(db_session, regular_user)
     with patch.object(socket, "gethostname", return_value="other"):
         await _call(db_session, regular_user)
+    with patch.object(os, "getpid", return_value=0):
+        await _call(db_session, regular_user)
 
     day = db_session.query(AuditLog).first().created_at.date()
+    host, pid = socket.gethostname(), os.getpid()
     assert {p.name: len(p.read_text().splitlines()) for p in directory.iterdir()} == {
-        f"mcp_audit_{day}_{socket.gethostname()}.jsonl": 2,
-        f"mcp_audit_{day}_other.jsonl": 1,
+        f"mcp_audit_{day}_{host}_{pid}.jsonl": 2,
+        f"mcp_audit_{day}_other_{pid}.jsonl": 1,
+        f"mcp_audit_{day}_{host}_0.jsonl": 1,
     }
 
 
@@ -199,6 +222,28 @@ async def test_a_line_cut_short_by_a_full_disk_is_taken_back(
 
     assert len(_events(directory)) == 2
     assert db_session.query(AuditLog).count() == 3
+
+
+def test_a_line_cut_short_does_not_take_another_thread_s_with_it(directory):
+    """The second thread would write between the first one's size check and cut."""
+    # pylint: disable=protected-access
+    path = directory / "file"
+    write = os.write
+    second = threading.Thread(target=audit_file._append, args=(path, b"whole\n"))
+
+    def cut_short(descriptor, data):
+        if data == b"whole\n":
+            return write(descriptor, data)
+        second.start()
+        second.join(0.2)
+        return write(descriptor, data[:2])
+
+    with patch.object(os, "write", side_effect=cut_short):
+        with pytest.raises(OSError):
+            audit_file._append(path, b"cut short\n")
+        second.join()
+
+    assert path.read_bytes() == b"whole\n"
 
 
 def _day_file(directory, days_ago, suffix=""):
@@ -240,13 +285,42 @@ def test_0_days_keeps_files_for_ever(directory, monkeypatch):
     assert [path.name for path in directory.iterdir()] == [old.name + ".gz"]
 
 
-def test_a_file_that_cannot_be_compressed_is_kept(directory):
+def test_a_file_is_never_readable_by_more_users_while_compressed(directory):
     past = _day_file(directory, 5)
+    past.chmod(0o600)
+    modes = []
+    copy = shutil.copyfileobj
+
+    def look(source, target):
+        modes.extend(path.stat().st_mode & 0o777 for path in directory.iterdir())
+        copy(source, target)
+
+    umask = os.umask(0o022)
+    try:
+        with patch("shutil.copyfileobj", side_effect=look):
+            audit_file.tidy()
+    finally:
+        os.umask(umask)
+
+    (compressed,) = directory.iterdir()
+    assert modes == [0o600, 0o600]
+    assert compressed.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_file_that_cannot_be_tidied_does_not_stop_the_others(directory, monkeypatch):
+    monkeypatch.setattr(settings, "AUDIT_LOG_FILE_DAYS", 30)
+    bad_date = directory / "mcp_audit_0000-00-00_gw.jsonl"
+    bad_date.touch()
+    past = _day_file(directory, 5)
+    expired = directory / past.name.replace("_gw", "_z").replace(
+        past.name[10:20], str(datetime.utcnow().date() - timedelta(days=31))
+    )
+    expired.touch()
 
     with patch("shutil.copyfileobj", side_effect=OSError):
         audit_file.tidy()
 
-    assert list(directory.iterdir()) == [past]
+    assert set(directory.iterdir()) == {bad_date, past}
 
 
 def test_the_directory_is_created_at_startup(directory, monkeypatch):
