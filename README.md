@@ -128,7 +128,13 @@ production refuses it.
 
 The gateway uses SQLite (`./mcp_gateway.db`) unless `DATABASE_URL` points
 elsewhere, for example `mysql+pymysql://user:password@host:3306/mcp_gateway`.
-Tables are created at startup.
+The gateway manages its schema with Alembic. For single-process development,
+startup applies pending migrations by default. In production, run
+`python -m mcp_gateway.migrate` with the gateway's configuration before starting
+it. On a shared database, run the command once before rolling out replicas in
+`DATABASE_MIGRATION_MODE=verify`. Follow the
+[database setup and upgrade steps](https://github.com/apache/gravitino-mcp-gateway/blob/main/docs/gravitino-mcp-gateway.md#database-setup-and-upgrades)
+when upgrading an existing 0.1.0 database.
 
 The token encryption key can also come from a file (`TOKEN_ENCRYPTION_KEY_FILE`)
 or from a secret store: `SECRET_STORAGE_BACKEND` is `local` (`./.secrets.json`,
@@ -221,6 +227,14 @@ uv run pytest -m "not integration"
 ```
 
 Tests marked `integration` need running services and are excluded above.
+
+When changing the database models, run `python -m mcp_gateway.migrate` against a
+disposable database and generate a candidate revision with
+`alembic revision --autogenerate -m "describe the change"`. Review the result for
+SQLite and MySQL, including data preservation, then rerun the migration and
+`alembic check`. CI applies the shipped revisions to fresh databases on both
+backends before checking for model drift.
+
 Check the formatting and run pylint with:
 
 ```bash

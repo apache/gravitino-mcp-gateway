@@ -40,6 +40,15 @@ def test_a_complete_production_configuration_is_accepted():
     assert _settings(**PRODUCTION).ENVIRONMENT == "production"
 
 
+def test_migration_mode_defaults_to_verify_in_production():
+    assert _settings(**PRODUCTION).database_migration_mode == "verify"
+    assert _settings(ENVIRONMENT="development").database_migration_mode == "auto"
+    assert (
+        _settings(**PRODUCTION, DATABASE_MIGRATION_MODE="auto").database_migration_mode
+        == "auto"
+    )
+
+
 @pytest.mark.parametrize("environment", ["production", "Production"])
 @pytest.mark.parametrize(
     "setting, value",
@@ -72,6 +81,7 @@ def test_development_allows_them():
         ({"JWT_SECRET_KEY": "too-short"}, "JWT_SECRET_KEY"),
         ({"JWT_ALGORITHM": "none"}, "JWT_ALGORITHM"),
         ({"JWT_AUDIENCE": "  "}, "JWT_AUDIENCE"),
+        ({"DATABASE_MIGRATION_MODE": "unknown"}, "DATABASE_MIGRATION_MODE"),
         ({"SERVICE_ACCOUNT_SECRET_PREFIX": "  "}, "SERVICE_ACCOUNT_SECRET_PREFIX"),
         # A typo would otherwise read secrets from a local file the container loses.
         ({"SECRET_STORAGE_BACKEND": "gcp-secret-manager"}, "SECRET_STORAGE_BACKEND"),

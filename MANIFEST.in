@@ -17,4 +17,5 @@
 
 # The sdist carries the tests, and the files they read, so that they run from it.
 recursive-include tests *.py
-include uv.lock LICENSE.bin
+recursive-include tests/fixtures *.sql
+include alembic.ini uv.lock LICENSE.bin

@@ -22,8 +22,9 @@ Database configuration and session management
 import ssl
 from typing import Optional
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from .config import settings
 
@@ -54,10 +55,15 @@ def _mysql_tls_args(ssl_mode: str, ca_file: Optional[str]) -> dict:
 # Configure connection args based on database type
 connect_args = {}
 pool_config = {"pool_pre_ping": True, "echo": False}  # Disable SQLAlchemy query logging
+database_url = make_url(settings.DATABASE_URL)
+backend = database_url.get_backend_name()
 
-if "sqlite" in settings.DATABASE_URL:
+if backend == "sqlite":
     connect_args = {"check_same_thread": False}
-elif "mysql" in settings.DATABASE_URL:
+    # In-memory SQLite must share a connection with the startup worker thread.
+    if database_url.database in (None, "", ":memory:"):
+        pool_config["poolclass"] = StaticPool
+elif backend == "mysql":
     pool_config.update(
         {
             "pool_size": settings.DATABASE_POOL_SIZE,
@@ -73,7 +79,7 @@ elif "mysql" in settings.DATABASE_URL:
     }
 
 # Create SQLAlchemy engine with utf8mb4 for MySQL
-if "mysql" in settings.DATABASE_URL:
+if backend == "mysql":
     engine = create_engine(
         _with_utf8mb4(settings.DATABASE_URL), connect_args=connect_args, **pool_config
     )
