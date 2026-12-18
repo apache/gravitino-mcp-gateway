@@ -38,8 +38,7 @@ from ..oauth.oidc_client import OIDCClient, get_configured_issuer
 from ..oauth.token_manager import (
     GATEWAY_TOKEN_SERVICE,
     TokenManager,
-    expires_in_seconds,
-    prefer_jwt_bearer,
+    coerce_expires_in,
 )
 from ..oauth_auth import email_from_claims, sync_person
 from ..pages import HOME, message_page, refused_sign_in_page
@@ -279,16 +278,13 @@ async def _signed_in_person(db: Session, code: str, state: str) -> User:
         raise HTTPException(status_code=403, detail="This account can't sign in")
 
     # Kept, encrypted, so that servers with single sign-on work without
-    # another sign-in. Prefer a JWT Bearer: Entra may return an opaque
-    # access_token, and the gateway only validates JWTs. Lifetime follows
-    # the selected token's exp when present (ID token ≠ access expires_in).
-    bearer = prefer_jwt_bearer(tokens["access_token"], tokens.get("id_token"))
+    # another sign-in. Entra may return expires_in as a JSON string.
     await TokenManager(db).store_user_oauth_token(
         user_id=user.id,
         service=GATEWAY_TOKEN_SERVICE,
-        access_token=bearer,
+        access_token=tokens["access_token"],
         refresh_token=tokens.get("refresh_token"),
-        expires_in=expires_in_seconds(bearer, tokens.get("expires_in", 3600)),
+        expires_in=tokens.get("expires_in", 3600),
     )
     return user
 
@@ -384,15 +380,12 @@ async def refresh_access_token(
             client_secret=settings.GATEWAY_OAUTH_CLIENT_SECRET,
         )
 
-        # Prefer a JWT the gateway (and this decode) can read. Entra may return
-        # an opaque access_token; fall back to id_token when present. Lifetime
-        # and the CLI response use the selected token's exp (or int expires_in).
-        bearer = prefer_jwt_bearer(
-            token_response.get("access_token", ""),
-            token_response.get("id_token"),
-        )
-        expires_in = expires_in_seconds(bearer, token_response.get("expires_in", 3600))
-        decoded = jwt.decode(bearer, options={"verify_signature": False})
+        # Decode the new access token to get user info (without verification
+        # since we trust the OIDC provider). Coerce expires_in: Entra may
+        # return a JSON string and CLI clients need an int.
+        access_token = token_response["access_token"]
+        expires_in = coerce_expires_in(token_response.get("expires_in", 3600))
+        decoded = jwt.decode(access_token, options={"verify_signature": False})
 
         user_email = email_from_claims(decoded)
         if not user_email:
@@ -409,7 +402,7 @@ async def refresh_access_token(
         await token_manager.store_user_oauth_token(
             user_id=user.id,
             service=GATEWAY_TOKEN_SERVICE,
-            access_token=bearer,
+            access_token=access_token,
             refresh_token=token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),
@@ -423,7 +416,7 @@ async def refresh_access_token(
         )
 
         return {
-            "access_token": bearer,
+            "access_token": access_token,
             "refresh_token": token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),

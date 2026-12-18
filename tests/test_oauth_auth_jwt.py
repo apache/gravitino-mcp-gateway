@@ -615,24 +615,6 @@ async def test_an_approved_client_authenticates_its_user(
     assert user.id == regular_user.id
 
 
-async def test_an_entra_id_token_without_appid_or_azp_authenticates(
-    db_session, regular_user, trusted_jwks, monkeypatch
-):
-    """Entra v1 ID tokens name the client only in aud (no appid/azp).
-
-    prefer_jwt_bearer falls back to the ID token when the access token is opaque;
-    JWT_AUDIENCE must match that aud (bare client id) for signature verification.
-    """
-    client_id = settings.GATEWAY_OAUTH_CLIENT_ID
-    monkeypatch.setattr(settings, "JWT_AUDIENCE", client_id)
-    token = _sign(_human_claims(email=regular_user.email, azp=None, aud=client_id))
-    request = make_starlette_request()
-
-    user = await _validate_oidc_jwt(token, db_session, request)
-
-    assert user.id == regular_user.id
-
-
 @pytest.mark.parametrize(
     "claims",
     [

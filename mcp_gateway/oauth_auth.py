@@ -481,43 +481,19 @@ def _triage(token: str) -> Optional[tuple]:
         return None
     cluster_id = _extract_eks_iss_id(issuer)
     # EKS tokens name the workload in sub; other providers name the client.
-    # Entra access tokens carry appid; Entra ID tokens (v1) often only name the
-    # client in aud — needed when prefer_jwt_bearer falls back to the ID token.
     client_id = (
         claims.get("sub")
         if cluster_id
         else (
-            claims.get("appid")  # Entra ID access token
+            claims.get("appid")  # Entra ID
             or claims.get("azp")
             or claims.get("client_id")
             or claims.get("cid")  # Okta
-            or _approved_audience_client_id(claims.get("aud"))
         )
     )
     if not client_id:
         return None
     return claims, issuer, cluster_id, client_id
-
-
-def _approved_audience_client_id(aud) -> Optional[str]:
-    """An ``aud`` value that is also an approved gateway OAuth client, or None.
-
-    Entra ID tokens put the app client id in ``aud`` and omit ``appid`` / ``azp``.
-    Only treat ``aud`` as the client when it matches a configured gateway client,
-    so a resource audience (API URI) is not mistaken for a client id.
-    """
-    candidates: list[str] = []
-    if isinstance(aud, str) and aud.strip():
-        candidates.append(aud.strip())
-    elif isinstance(aud, list):
-        candidates.extend(
-            item.strip() for item in aud if isinstance(item, str) and item.strip()
-        )
-    approved = frozenset(settings.gateway_oauth_client_ids)
-    for candidate in candidates:
-        if candidate in approved:
-            return candidate
-    return None
 
 
 async def _validate_service_account_jwt(  # pylint: disable=too-many-arguments

@@ -23,12 +23,10 @@ Tokens are encrypted with real AES-256-GCM, so "encrypted at rest" is proven, no
 """
 
 import asyncio
-import time
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-import jwt as pyjwt
 import pytest
 import requests
 
@@ -37,45 +35,13 @@ from mcp_gateway.models import MCPCatalog, OAuthToken
 from mcp_gateway.oauth import mcp_oauth_discovery
 from mcp_gateway.oauth.token_encryption import TokenEncryption
 from mcp_gateway.oauth.token_manager import (
-    SLACK_TOKEN_SERVICE,
     TokenManager,
     coerce_expires_in,
-    expires_in_seconds,
-    prefer_jwt_bearer,
 )
 
 TOKEN_ENDPOINT = "https://mcp.example.com/v1/token"
 
 # ---------------------------------------------------------------- helpers
-
-
-@pytest.mark.parametrize(
-    "access, id_token, expected",
-    [
-        ("eyJaccess", "eyJid", "eyJaccess"),
-        ("PBgABAQIopaque", "eyJid", "eyJid"),
-        ("PBgABAQIopaque", None, "PBgABAQIopaque"),
-        ("", "eyJid", "eyJid"),
-    ],
-    ids=["jwt access", "opaque access", "opaque with no id token", "blank access"],
-)
-def test_prefer_jwt_bearer_keeps_a_jwt_access_token_or_falls_back_to_the_id_token(
-    access, id_token, expected
-):
-    assert prefer_jwt_bearer(access, id_token) == expected
-
-
-def test_expires_in_seconds_prefers_a_jwt_exp_over_the_providers_expires_in():
-    exp = int(time.time()) + 90
-    bearer = pyjwt.encode(
-        {"exp": exp}, "the-providers-key-of-32-bytes-or-more", algorithm="HS256"
-    )
-    assert 80 <= expires_in_seconds(bearer, expires_in=3600) <= 90
-
-
-def test_expires_in_seconds_coerces_a_string_expires_in_when_there_is_no_exp():
-    assert expires_in_seconds("not-a-jwt", expires_in="1200") == 1200
-    assert isinstance(expires_in_seconds("not-a-jwt", expires_in="1200"), int)
 
 
 def test_coerce_expires_in_turns_provider_strings_into_ints():
@@ -363,36 +329,6 @@ class TestRetrieval:
         )
 
         assert await tm.get_user_oauth_token(regular_user.id, "svc") == "fresh"
-
-    async def test_renewing_a_slack_gateway_token_prefers_a_jwt_bearer(
-        self, tm, db_session, regular_user
-    ):
-        """Slack keeps the gateway JWT under slack_gateway; Entra may refresh opaque."""
-        await _store_expired(tm, regular_user.id, SLACK_TOKEN_SERVICE)
-        id_token = pyjwt.encode(
-            {
-                "email": regular_user.email,
-                "email_verified": True,
-                "exp": int(time.time()) + 600,
-            },
-            "the-providers-key-of-32-bytes-or-more",
-            algorithm="HS256",
-        )
-        tm.oidc_client.refresh_access_token = MagicMock(
-            return_value={
-                "access_token": "PBgABAQIopaque",
-                "id_token": id_token,
-                "expires_in": 3600,
-            }
-        )
-
-        assert (
-            await tm.get_user_oauth_token(regular_user.id, SLACK_TOKEN_SERVICE)
-            == id_token
-        )
-        row = _row(db_session, regular_user.id, SLACK_TOKEN_SERVICE)
-        remaining = int((row.expires_at - datetime.utcnow()).total_seconds())
-        assert 580 <= remaining <= 600
 
     @pytest.mark.parametrize(
         "own_sign_in", [False, True], ids=["gateway-provider", "own-sign-in"]
@@ -824,7 +760,7 @@ class TestConnectMcpWithObo:
     @pytest.mark.parametrize(
         "scopes, target_scope",
         [
-            (None, "api://app-123/.default"),
+            (None, "app-123/.default"),
             ("api://custom/.default", "api://custom/.default"),
         ],
         ids=["servers-app", "configured-scopes"],

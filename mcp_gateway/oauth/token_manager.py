@@ -22,13 +22,11 @@ Tokens are encrypted with AES-256-GCM before they are stored in the database.
 
 import asyncio
 import logging
-import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Union
 
 import httpx
-import jwt
 import requests
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -58,53 +56,12 @@ EXPIRY_LEEWAY = timedelta(seconds=60)
 _refresh_locks: Dict[tuple, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
-def prefer_jwt_bearer(access_token: str, id_token: Optional[str] = None) -> str:
-    """A JWT the gateway can validate as Bearer, preferring the access token.
-
-    The gateway only accepts JWTs (``ey…``). Some providers — Entra ID when the
-    app has no exposed API, or when login asked for the wrong resource — return
-    an opaque access token. Prefer the access token when it is a JWT; otherwise
-    fall back to the ID token, which is always a JWT after a successful OIDC
-    sign-in. On-Behalf-Of still needs a JWT access token for the gateway API.
-    """
-    if access_token and access_token.startswith("ey"):
-        return access_token
-    if id_token and id_token.startswith("ey"):
-        logger.warning(
-            "Non-JWT access token from the identity provider; using the ID "
-            "token as the gateway bearer. For Entra ID, expose an API and "
-            "request api://<client-id>/.default so access tokens are JWTs "
-            "(needed for On-Behalf-Of exchanges)."
-        )
-        return id_token
-    return access_token
-
-
 def coerce_expires_in(expires_in: Optional[Union[int, str]] = 3600) -> int:
     """Provider ``expires_in`` as an int (Entra may return a JSON string)."""
     try:
         return int(3600 if expires_in is None else expires_in)
     except (TypeError, ValueError):
         return 3600
-
-
-def expires_in_seconds(
-    bearer: str, expires_in: Optional[Union[int, str]] = 3600
-) -> int:
-    """Seconds until ``bearer`` should be treated as expired.
-
-    When ``bearer`` is a JWT with ``exp``, use that claim — the ID token's
-    lifetime can differ from the access token's ``expires_in``. Otherwise
-    coerce the provider's ``expires_in`` (Entra may return a JSON string).
-    """
-    if bearer and bearer.startswith("ey"):
-        try:
-            exp = jwt.decode(bearer, options={"verify_signature": False}).get("exp")
-        except jwt.InvalidTokenError:
-            exp = None
-        if isinstance(exp, (int, float)):
-            return max(int(exp) - int(time.time()), 0)
-    return coerce_expires_in(expires_in)
 
 
 def token_expired(expires_at: Optional[datetime]) -> bool:
@@ -311,18 +268,12 @@ class TokenManager:
                 client_id=settings.GATEWAY_OAUTH_CLIENT_ID,
                 client_secret=settings.GATEWAY_OAUTH_CLIENT_SECRET,
             )
-            bearer = token_response["access_token"]
-            expires_in = token_response.get("expires_in", 3600)
-            # Portal and Slack both keep a gateway JWT under reserved services.
-            if service in RESERVED_SERVICE_IDS:
-                bearer = prefer_jwt_bearer(bearer, token_response.get("id_token"))
-                expires_in = expires_in_seconds(bearer, expires_in)
             await self.store_user_oauth_token(
                 user_id=user_id,
                 service=service,
-                access_token=bearer,
+                access_token=token_response["access_token"],
                 refresh_token=token_response.get("refresh_token", refresh_token),
-                expires_in=expires_in,
+                expires_in=token_response.get("expires_in", 3600),
             )
             return True
         except Exception as e:  # pylint: disable=broad-exception-caught
@@ -556,7 +507,10 @@ class TokenManager:
     ) -> Dict[str, Any]:
         """Exchange the user's gateway token for a token for ``mcp``."""
         if on_behalf_of:
-            target_scope = mcp.oauth_scopes or f"api://{mcp.audience}/.default"
+            # Do not force an api:// prefix: Gravitino serviceAudience is often
+            # the bare client id, and Entra returns aud matching the scope form.
+            # Operators that need api://… set audience or oauth_scopes that way.
+            target_scope = mcp.oauth_scopes or f"{mcp.audience}/.default"
             logger.info(
                 "On-Behalf-Of exchange: service=%s, scope=%s",
                 mcp.service_id,
