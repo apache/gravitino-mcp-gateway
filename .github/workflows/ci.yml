@@ -82,6 +82,52 @@ jobs:
           uv run pylint ${SOURCES}
       - name: Unit tests
         run: uv run pytest -m "not integration"
+      - name: Run migrations from the installed wheel
+        env:
+          ENVIRONMENT: development
+          JWT_AUDIENCE: ci
+          OIDC_ISSUER: https://idp.example.com
+          OIDC_JWKS_URI: https://idp.example.com/jwks
+        run: |
+          uv build
+          uv venv "$RUNNER_TEMP/migration-wheel"
+          uv pip install --python "$RUNNER_TEMP/migration-wheel/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          export JWT_SECRET_KEY="$(openssl rand -hex 32)"
+          "$RUNNER_TEMP/migration-wheel/bin/python" -m mcp_gateway.migrate
+
+  mysql-migrations:
+    name: MySQL migrations and schema drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-migrations
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        run: python -m pip install "uv==${UV_VERSION}"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Run MySQL migration tests
+        env:
+          MCP_GATEWAY_MIGRATION_MYSQL_URL: mysql+pymysql://root:ci-migrations@127.0.0.1:${{ job.services.mysql.ports[3306] }}/
+        run: uv run pytest -m integration tests/test_migrations.py
 
   integration:
     name: Integration tests
@@ -136,14 +182,22 @@ jobs:
         run: docker build -f docker/Dockerfile -t gravitino-mcp-gateway:ci .
       - name: Start the image
         run: |
-          docker run -d --name gateway -p 8000:8000 \
-            -e ENVIRONMENT=development \
-            -e JWT_SECRET_KEY="$(openssl rand -hex 32)" \
-            -e TOKEN_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
-            -e JWT_AUDIENCE=ci \
-            -e OIDC_ISSUER=https://idp.example.com \
-            -e OIDC_JWKS_URI=https://idp.example.com/jwks \
-            gravitino-mcp-gateway:ci
+          cat > "$RUNNER_TEMP/gateway.env" <<EOF
+          ENVIRONMENT=development
+          DATABASE_MIGRATION_MODE=verify
+          JWT_SECRET_KEY=$(openssl rand -hex 32)
+          TOKEN_ENCRYPTION_KEY=$(openssl rand -base64 32)
+          JWT_AUDIENCE=ci
+          OIDC_ISSUER=https://idp.example.com
+          OIDC_JWKS_URI=https://idp.example.com/jwks
+          EOF
+          docker volume create gateway-ci-data
+          docker run --rm --env-file "$RUNNER_TEMP/gateway.env" \
+            -v gateway-ci-data:/opt/mcp-gateway/data \
+            --entrypoint /opt/mcp-gateway/.venv/bin/python \
+            gravitino-mcp-gateway:ci -m mcp_gateway.migrate
+          docker run -d --name gateway -p 8000:8000 --env-file "$RUNNER_TEMP/gateway.env" \
+            -v gateway-ci-data:/opt/mcp-gateway/data gravitino-mcp-gateway:ci
           for _ in $(seq 1 30); do
             if curl -fsS http://localhost:8000/health; then exit 0; fi
             sleep 2
