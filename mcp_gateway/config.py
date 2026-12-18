@@ -454,10 +454,6 @@ class Settings(BaseSettings):
         scopes = ["openid", "profile", "email", "offline_access"]
         if self.OIDC_PROVIDER == "azure" and self.GATEWAY_OAUTH_CLIENT_ID:
             # Entra only issues a token for the gateway itself when asked for it.
-            # Keep {client_id}/.default (not api://…) so App ID URI = bare GUID
-            # still works; override with GATEWAY_LOGIN_SCOPES when the URI is
-            # api://{client-id}. Opaque access tokens are handled by
-            # prefer_jwt_bearer (ID token fallback).
             scopes.append(f"{self.GATEWAY_OAUTH_CLIENT_ID}/.default")
         else:
             # The scopes MCP clients ask for, such as one that puts the gateway
