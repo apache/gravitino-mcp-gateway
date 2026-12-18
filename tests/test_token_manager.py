@@ -34,11 +34,27 @@ from mcp_gateway.config import settings
 from mcp_gateway.models import MCPCatalog, OAuthToken
 from mcp_gateway.oauth import mcp_oauth_discovery
 from mcp_gateway.oauth.token_encryption import TokenEncryption
-from mcp_gateway.oauth.token_manager import TokenManager
+from mcp_gateway.oauth.token_manager import TokenManager, prefer_jwt_bearer
 
 TOKEN_ENDPOINT = "https://mcp.example.com/v1/token"
 
 # ---------------------------------------------------------------- helpers
+
+
+@pytest.mark.parametrize(
+    "access, id_token, expected",
+    [
+        ("eyJaccess", "eyJid", "eyJaccess"),
+        ("PBgABAQIopaque", "eyJid", "eyJid"),
+        ("PBgABAQIopaque", None, "PBgABAQIopaque"),
+        ("", "eyJid", "eyJid"),
+    ],
+    ids=["jwt access", "opaque access", "opaque with no id token", "blank access"],
+)
+def test_prefer_jwt_bearer_keeps_a_jwt_access_token_or_falls_back_to_the_id_token(
+    access, id_token, expected
+):
+    assert prefer_jwt_bearer(access, id_token) == expected
 
 
 class _FakeAsyncClient:
@@ -240,6 +256,19 @@ class TestStorage:
             timedelta(seconds=50)
             < expires_at - datetime.utcnow()
             < timedelta(seconds=70)
+        )
+
+    async def test_a_string_expires_in_is_accepted(self, tm, db_session, regular_user):
+        """Entra ID may return expires_in as a JSON string."""
+        await tm.store_user_oauth_token(
+            regular_user.id, "trino", "access", expires_in="90"
+        )
+
+        expires_at = _row(db_session, regular_user.id, "trino").expires_at
+        assert (
+            timedelta(seconds=80)
+            < expires_at - datetime.utcnow()
+            < timedelta(seconds=100)
         )
 
 

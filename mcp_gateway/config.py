@@ -453,8 +453,10 @@ class Settings(BaseSettings):
             return self.GATEWAY_LOGIN_SCOPES
         scopes = ["openid", "profile", "email", "offline_access"]
         if self.OIDC_PROVIDER == "azure" and self.GATEWAY_OAUTH_CLIENT_ID:
-            # Entra only issues a token for the gateway itself when asked for it.
-            scopes.append(f"{self.GATEWAY_OAUTH_CLIENT_ID}/.default")
+            # Entra issues a JWT for the gateway only when asked for its exposed
+            # API. Bare {client_id}/.default often yields an opaque Graph token
+            # the gateway cannot validate as Bearer.
+            scopes.append(f"api://{self.GATEWAY_OAUTH_CLIENT_ID}/.default")
         else:
             # The scopes MCP clients ask for, such as one that puts the gateway
             # in the token's audience, so the stored token is like theirs.

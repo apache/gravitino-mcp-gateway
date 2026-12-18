@@ -56,6 +56,28 @@ EXPIRY_LEEWAY = timedelta(seconds=60)
 _refresh_locks: Dict[tuple, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
+def prefer_jwt_bearer(access_token: str, id_token: Optional[str] = None) -> str:
+    """A JWT the gateway can validate as Bearer, preferring the access token.
+
+    The gateway only accepts JWTs (``ey…``). Some providers — Entra ID when the
+    app has no exposed API, or when login asked for the wrong resource — return
+    an opaque access token. Prefer the access token when it is a JWT; otherwise
+    fall back to the ID token, which is always a JWT after a successful OIDC
+    sign-in. On-Behalf-Of still needs a JWT access token for the gateway API.
+    """
+    if access_token and access_token.startswith("ey"):
+        return access_token
+    if id_token and id_token.startswith("ey"):
+        logger.warning(
+            "Non-JWT access token from the identity provider; using the ID "
+            "token as the gateway bearer. For Entra ID, expose an API and "
+            "request api://<client-id>/.default so access tokens are JWTs "
+            "(needed for On-Behalf-Of exchanges)."
+        )
+        return id_token
+    return access_token
+
+
 def token_expired(expires_at: Optional[datetime]) -> bool:
     """Whether a token that expires at ``expires_at`` should no longer be used."""
     return expires_at is not None and datetime.utcnow() >= expires_at - EXPIRY_LEEWAY
@@ -112,7 +134,8 @@ class TokenManager:
         values = {
             "access_token_encrypted": access_token_encrypted,
             "refresh_token_encrypted": refresh_token_encrypted,
-            "expires_at": datetime.utcnow() + timedelta(seconds=expires_in),
+            # Some providers (e.g. Entra ID) return expires_in as a JSON string.
+            "expires_at": datetime.utcnow() + timedelta(seconds=int(expires_in)),
         }
         if self._update_stored(user_id, service, values):
             self.db.commit()
@@ -258,10 +281,13 @@ class TokenManager:
                 client_id=settings.GATEWAY_OAUTH_CLIENT_ID,
                 client_secret=settings.GATEWAY_OAUTH_CLIENT_SECRET,
             )
+            bearer = token_response["access_token"]
+            if service == GATEWAY_TOKEN_SERVICE:
+                bearer = prefer_jwt_bearer(bearer, token_response.get("id_token"))
             await self.store_user_oauth_token(
                 user_id=user_id,
                 service=service,
-                access_token=token_response["access_token"],
+                access_token=bearer,
                 refresh_token=token_response.get("refresh_token", refresh_token),
                 expires_in=token_response.get("expires_in", 3600),
             )

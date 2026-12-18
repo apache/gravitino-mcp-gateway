@@ -35,7 +35,11 @@ from ..config import settings
 from ..database import get_db
 from ..models import OAuthState, User
 from ..oauth.oidc_client import OIDCClient, get_configured_issuer
-from ..oauth.token_manager import GATEWAY_TOKEN_SERVICE, TokenManager
+from ..oauth.token_manager import (
+    GATEWAY_TOKEN_SERVICE,
+    TokenManager,
+    prefer_jwt_bearer,
+)
 from ..oauth_auth import email_from_claims, sync_person
 from ..pages import HOME, message_page, refused_sign_in_page
 from ..sessions import (
@@ -274,11 +278,12 @@ async def _signed_in_person(db: Session, code: str, state: str) -> User:
         raise HTTPException(status_code=403, detail="This account can't sign in")
 
     # Kept, encrypted, so that servers with single sign-on work without
-    # another sign-in.
+    # another sign-in. Prefer a JWT Bearer: Entra may return an opaque
+    # access_token, and the gateway only validates JWTs.
     await TokenManager(db).store_user_oauth_token(
         user_id=user.id,
         service=GATEWAY_TOKEN_SERVICE,
-        access_token=tokens["access_token"],
+        access_token=prefer_jwt_bearer(tokens["access_token"], tokens.get("id_token")),
         refresh_token=tokens.get("refresh_token"),
         expires_in=tokens.get("expires_in", 3600),
     )
@@ -376,10 +381,13 @@ async def refresh_access_token(
             client_secret=settings.GATEWAY_OAUTH_CLIENT_SECRET,
         )
 
-        # Decode the new access token to get user info (without verification since we trust OIDC provider)
-        decoded = jwt.decode(
-            token_response["access_token"], options={"verify_signature": False}
+        # Prefer a JWT the gateway (and this decode) can read. Entra may return
+        # an opaque access_token; fall back to id_token when present.
+        bearer = prefer_jwt_bearer(
+            token_response.get("access_token", ""),
+            token_response.get("id_token"),
         )
+        decoded = jwt.decode(bearer, options={"verify_signature": False})
 
         user_email = email_from_claims(decoded)
         if not user_email:
@@ -396,7 +404,7 @@ async def refresh_access_token(
         await token_manager.store_user_oauth_token(
             user_id=user.id,
             service=GATEWAY_TOKEN_SERVICE,
-            access_token=token_response["access_token"],
+            access_token=bearer,
             refresh_token=token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),
@@ -410,7 +418,7 @@ async def refresh_access_token(
         )
 
         return {
-            "access_token": token_response["access_token"],
+            "access_token": bearer,
             "refresh_token": token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),

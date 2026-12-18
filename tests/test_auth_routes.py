@@ -277,10 +277,10 @@ def test_signing_in_sends_the_browser_to_the_provider_with_a_state_tied_to_it(
     "configured, scope",
     [
         ({}, "openid profile email offline_access"),
-        # Without it Entra issues a Graph token, which can't be exchanged later.
+        # Without the exposed API, Entra issues a Graph token (often opaque).
         (
             {"OIDC_PROVIDER": "azure"},
-            "openid profile email offline_access client-id/.default",
+            "openid profile email offline_access api://client-id/.default",
         ),
         ({"GATEWAY_LOGIN_SCOPES": "openid gravitino"}, "openid gravitino"),
         # The stored token is exchanged like MCP clients', so it needs their audience.
@@ -528,6 +528,21 @@ def test_a_sign_in_creates_the_person_and_lands_only_on_a_gateway_page(
     assert LOGIN_NONCE in _cookies(resp, cleared=True)
 
 
+def test_a_sign_in_stores_the_id_token_when_the_access_token_is_not_a_jwt(
+    client, token_endpoint, token_manager
+):
+    """Entra may return an opaque access token; the gateway only validates JWTs."""
+    id_token = _id_token()
+    token_endpoint.post.return_value = _tokens_reply(id_token)
+
+    assert _callback(client).status_code == 302
+
+    stored = token_manager.store_user_oauth_token.await_args.kwargs
+    assert stored["service"] == "gateway"
+    assert stored["access_token"] == id_token
+    assert stored["access_token"].startswith("ey")
+
+
 def test_two_people_with_the_same_display_name_can_both_sign_in(
     client, db_session, token_endpoint
 ):
@@ -576,8 +591,9 @@ def test_refreshing_stores_the_persons_new_token_and_keeps_the_refresh_token(
     client, regular_user, token_manager, provider_refresh, claims
 ):
     """Providers may not rotate the refresh token; dropping it would sign the person out."""
+    access = _provider_token(**claims)
     provider_refresh.return_value = {
-        "access_token": _provider_token(**claims),
+        "access_token": access,
         "expires_in": 1200,
     }
 
@@ -587,12 +603,32 @@ def test_refreshing_stores_the_persons_new_token_and_keeps_the_refresh_token(
     body = resp.json()
     assert (body["token_type"], body["expires_in"]) == ("Bearer", 1200)
     assert body["refresh_token"] == "old-refresh"
+    assert body["access_token"] == access
     stored = token_manager.store_user_oauth_token.await_args.kwargs
     assert (stored["user_id"], stored["service"], stored["refresh_token"]) == (
         regular_user.id,
         "gateway",
         "old-refresh",
     )
+    assert stored["access_token"] == access
+
+
+def test_refreshing_returns_the_id_token_when_the_access_token_is_not_a_jwt(
+    client, regular_user, token_manager, provider_refresh
+):
+    id_token = _provider_token(email=REGULAR_EMAIL)
+    provider_refresh.return_value = {
+        "access_token": "PBgABAQIopaque",
+        "id_token": id_token,
+        "expires_in": 1200,
+    }
+
+    resp = client.post(REFRESH_URL, json={"refresh_token": "old-refresh"})
+
+    assert resp.status_code == 200
+    assert resp.json()["access_token"] == id_token
+    stored = token_manager.store_user_oauth_token.await_args.kwargs
+    assert stored["access_token"] == id_token
 
 
 @pytest.mark.parametrize(
