@@ -87,8 +87,9 @@ from sqlalchemy.pool import StaticPool
 
 from mcp_gateway import main
 from mcp_gateway.config import settings
-from mcp_gateway.database import Base, SessionLocal, engine, get_db
+from mcp_gateway.database import SessionLocal, engine, get_db
 from mcp_gateway.main import app
+from mcp_gateway.migrate import ensure_schema
 from mcp_gateway.models import MCPCatalog, MCPUserPermission, User
 from mcp_gateway.oauth_auth import get_user_from_bearer_token
 
@@ -118,10 +119,9 @@ def fixture_no_upstream_sessions(monkeypatch):
     monkeypatch.setattr(mcp_upstream, "_upstream_sessions", {})
 
 
-@pytest.fixture(scope="function", name="db_engine")
-def fixture_db_engine():
+def _memory_engine():
     """
-    Create a fresh in-memory SQLite engine for each test.
+    An in-memory SQLite engine.
 
     StaticPool is required for sqlite:///:memory: so that
     *all* connection checkouts from the pool reuse the same
@@ -129,17 +129,35 @@ def fixture_db_engine():
     connection back to the pool; on the next checkout SQLAlchemy
     might open a brand-new :memory: DB that has no tables at all.
     """
-    test_engine = create_engine(
+    return create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(bind=test_engine)
+
+
+@pytest.fixture(scope="session", name="migrated_database")
+def fixture_migrated_database():
+    """A database migrated once to the bundled head, which each test copies."""
+    template = _memory_engine()
+    ensure_schema(template, auto=True)
+    with template.connect() as connection:
+        yield connection.connection.driver_connection
+    template.dispose()
+
+
+@pytest.fixture(scope="function", name="db_engine")
+def fixture_db_engine(monkeypatch, migrated_database):
+    """Create a fresh in-memory SQLite engine for each test."""
+    test_engine = _memory_engine()
+    with test_engine.connect() as connection:
+        migrated_database.backup(connection.connection.driver_connection)
     # The app's own sessions, such as its background tasks', use it too.
+    monkeypatch.setattr(main, "engine", test_engine)
     SessionLocal.configure(bind=test_engine)
     yield test_engine
     SessionLocal.configure(bind=engine)
-    Base.metadata.drop_all(bind=test_engine)
+    test_engine.dispose()
 
 
 @pytest.fixture(scope="function", name="db_session")

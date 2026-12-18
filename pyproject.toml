@@ -36,6 +36,7 @@ classifiers = [
 ]
 # The gateway server, the CLI (whose local proxy runs on FastAPI) and the SDK.
 dependencies = [
+    "alembic>=1.14,<2",
     "click>=8.1,<9",
     "cryptography>=50.0.1,<52",
     "fastapi>=0.132.0,<1",
@@ -91,6 +92,7 @@ include = [
 
 [tool.setuptools.package-data]
 mcp_gateway = ["templates/*.html"]
+"mcp_gateway.migrations" = ["alembic.ini", "script.py.mako"]
 
 [tool.black]
 # The oldest Python the project supports, as requires-python says.

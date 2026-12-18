@@ -96,6 +96,7 @@ class Settings(BaseSettings):
 
     # SQLite, or MySQL: "mysql+pymysql://user:password@host:3306/database".
     DATABASE_URL: str = "sqlite:///./mcp_gateway.db"
+    DATABASE_MIGRATION_MODE: Literal["auto", "verify"] | None = None
     # TLS for MySQL, as in MySQL's --ssl-mode: PREFERRED uses TLS when the server
     # offers it. REQUIRED does not check the server certificate.
     DATABASE_SSL_MODE: Literal[
@@ -399,6 +400,13 @@ class Settings(BaseSettings):
         if problems:
             raise ValueError("ENVIRONMENT=production, but " + "; ".join(problems))
         return self
+
+    @property
+    def database_migration_mode(self) -> Literal["auto", "verify"]:
+        """Production verifies the revision after a dedicated migration job."""
+        if self.DATABASE_MIGRATION_MODE is not None:
+            return self.DATABASE_MIGRATION_MODE
+        return "verify" if self.ENVIRONMENT == "production" else "auto"
 
     @property
     def device_flow_allowed_client_ids(self) -> set[str]:
