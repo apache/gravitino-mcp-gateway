@@ -277,10 +277,10 @@ def test_signing_in_sends_the_browser_to_the_provider_with_a_state_tied_to_it(
     "configured, scope",
     [
         ({}, "openid profile email offline_access"),
-        # Without the exposed API, Entra issues a Graph token (often opaque).
+        # Without it Entra issues a Graph token, which can't be exchanged later.
         (
             {"OIDC_PROVIDER": "azure"},
-            "openid profile email offline_access api://client-id/.default",
+            "openid profile email offline_access client-id/.default",
         ),
         ({"GATEWAY_LOGIN_SCOPES": "openid gravitino"}, "openid gravitino"),
         # The stored token is exchanged like MCP clients', so it needs their audience.
