@@ -625,9 +625,7 @@ async def test_an_entra_id_token_without_appid_or_azp_authenticates(
     """
     client_id = settings.GATEWAY_OAUTH_CLIENT_ID
     monkeypatch.setattr(settings, "JWT_AUDIENCE", client_id)
-    token = _sign(
-        _human_claims(email=regular_user.email, azp=None, aud=client_id)
-    )
+    token = _sign(_human_claims(email=regular_user.email, azp=None, aud=client_id))
     request = make_starlette_request()
 
     user = await _validate_oidc_jwt(token, db_session, request)

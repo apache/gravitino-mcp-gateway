@@ -38,6 +38,7 @@ from ..oauth.oidc_client import OIDCClient, get_configured_issuer
 from ..oauth.token_manager import (
     GATEWAY_TOKEN_SERVICE,
     TokenManager,
+    expires_in_seconds,
     prefer_jwt_bearer,
 )
 from ..oauth_auth import email_from_claims, sync_person
@@ -279,13 +280,15 @@ async def _signed_in_person(db: Session, code: str, state: str) -> User:
 
     # Kept, encrypted, so that servers with single sign-on work without
     # another sign-in. Prefer a JWT Bearer: Entra may return an opaque
-    # access_token, and the gateway only validates JWTs.
+    # access_token, and the gateway only validates JWTs. Lifetime follows
+    # the selected token's exp when present (ID token ≠ access expires_in).
+    bearer = prefer_jwt_bearer(tokens["access_token"], tokens.get("id_token"))
     await TokenManager(db).store_user_oauth_token(
         user_id=user.id,
         service=GATEWAY_TOKEN_SERVICE,
-        access_token=prefer_jwt_bearer(tokens["access_token"], tokens.get("id_token")),
+        access_token=bearer,
         refresh_token=tokens.get("refresh_token"),
-        expires_in=tokens.get("expires_in", 3600),
+        expires_in=expires_in_seconds(bearer, tokens.get("expires_in", 3600)),
     )
     return user
 
@@ -382,11 +385,13 @@ async def refresh_access_token(
         )
 
         # Prefer a JWT the gateway (and this decode) can read. Entra may return
-        # an opaque access_token; fall back to id_token when present.
+        # an opaque access_token; fall back to id_token when present. Lifetime
+        # and the CLI response use the selected token's exp (or int expires_in).
         bearer = prefer_jwt_bearer(
             token_response.get("access_token", ""),
             token_response.get("id_token"),
         )
+        expires_in = expires_in_seconds(bearer, token_response.get("expires_in", 3600))
         decoded = jwt.decode(bearer, options={"verify_signature": False})
 
         user_email = email_from_claims(decoded)
@@ -408,7 +413,7 @@ async def refresh_access_token(
             refresh_token=token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),
-            expires_in=token_response.get("expires_in", 3600),
+            expires_in=expires_in,
         )
 
         logger.info(
@@ -422,7 +427,7 @@ async def refresh_access_token(
             "refresh_token": token_response.get(
                 "refresh_token", refresh_request.refresh_token
             ),
-            "expires_in": token_response.get("expires_in", 3600),
+            "expires_in": expires_in,
             "token_type": "Bearer",
         }
 

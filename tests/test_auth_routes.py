@@ -23,6 +23,7 @@ started it, for a person, with an ID token meant for this gateway; that no
 redirect leaves the gateway; and that signing out destroys the stored tokens.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, MagicMock
@@ -531,7 +532,11 @@ def test_a_sign_in_creates_the_person_and_lands_only_on_a_gateway_page(
 def test_a_sign_in_stores_the_id_token_when_the_access_token_is_not_a_jwt(
     client, token_endpoint, token_manager
 ):
-    """Entra may return an opaque access token; the gateway only validates JWTs."""
+    """Entra may return an opaque access token; the gateway only validates JWTs.
+
+    The ID token's exp (here five minutes) must drive stored lifetime, not the
+    access token's expires_in (3600).
+    """
     id_token = _id_token()
     token_endpoint.post.return_value = _tokens_reply(id_token)
 
@@ -541,6 +546,9 @@ def test_a_sign_in_stores_the_id_token_when_the_access_token_is_not_a_jwt(
     assert stored["service"] == "gateway"
     assert stored["access_token"] == id_token
     assert stored["access_token"].startswith("ey")
+    assert isinstance(stored["expires_in"], int)
+    assert 250 <= stored["expires_in"] <= 300
+    assert stored["expires_in"] != 3600
 
 
 def test_two_people_with_the_same_display_name_can_both_sign_in(
@@ -616,19 +624,47 @@ def test_refreshing_stores_the_persons_new_token_and_keeps_the_refresh_token(
 def test_refreshing_returns_the_id_token_when_the_access_token_is_not_a_jwt(
     client, regular_user, token_manager, provider_refresh
 ):
-    id_token = _provider_token(email=REGULAR_EMAIL)
+    """When the ID token is the bearer, lifetime follows its exp, not expires_in."""
+    exp = int(time.time()) + 600
+    id_token = _provider_token(email=REGULAR_EMAIL, exp=exp)
     provider_refresh.return_value = {
         "access_token": "PBgABAQIopaque",
         "id_token": id_token,
-        "expires_in": 1200,
+        "expires_in": 3600,
     }
 
     resp = client.post(REFRESH_URL, json={"refresh_token": "old-refresh"})
 
     assert resp.status_code == 200
-    assert resp.json()["access_token"] == id_token
+    body = resp.json()
+    assert body["access_token"] == id_token
+    assert isinstance(body["expires_in"], int)
+    assert 590 <= body["expires_in"] <= 600
+    assert body["expires_in"] != 3600
     stored = token_manager.store_user_oauth_token.await_args.kwargs
     assert stored["access_token"] == id_token
+    assert stored["expires_in"] == body["expires_in"]
+
+
+def test_refreshing_returns_expires_in_as_an_int_when_the_provider_sends_a_string(
+    client, regular_user, token_manager, provider_refresh
+):
+    """Entra may return expires_in as a JSON string; CLI clients need an int."""
+    access = _provider_token(email=REGULAR_EMAIL)
+    provider_refresh.return_value = {
+        "access_token": access,
+        "expires_in": "1200",
+    }
+
+    resp = client.post(REFRESH_URL, json={"refresh_token": "old-refresh"})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["access_token"] == access
+    assert body["expires_in"] == 1200
+    assert isinstance(body["expires_in"], int)
+    stored = token_manager.store_user_oauth_token.await_args.kwargs
+    assert stored["expires_in"] == 1200
 
 
 @pytest.mark.parametrize(

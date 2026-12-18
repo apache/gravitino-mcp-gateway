@@ -22,11 +22,13 @@ Tokens are encrypted with AES-256-GCM before they are stored in the database.
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import httpx
+import jwt
 import requests
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
@@ -76,6 +78,28 @@ def prefer_jwt_bearer(access_token: str, id_token: Optional[str] = None) -> str:
         )
         return id_token
     return access_token
+
+
+def expires_in_seconds(
+    bearer: str, expires_in: Optional[Union[int, str]] = 3600
+) -> int:
+    """Seconds until ``bearer`` should be treated as expired.
+
+    When ``bearer`` is a JWT with ``exp``, use that claim — the ID token's
+    lifetime can differ from the access token's ``expires_in``. Otherwise
+    coerce the provider's ``expires_in`` (Entra may return a JSON string).
+    """
+    if bearer and bearer.startswith("ey"):
+        try:
+            exp = jwt.decode(bearer, options={"verify_signature": False}).get("exp")
+        except jwt.InvalidTokenError:
+            exp = None
+        if isinstance(exp, (int, float)):
+            return max(int(exp) - int(time.time()), 0)
+    try:
+        return int(3600 if expires_in is None else expires_in)
+    except (TypeError, ValueError):
+        return 3600
 
 
 def token_expired(expires_at: Optional[datetime]) -> bool:
@@ -282,14 +306,17 @@ class TokenManager:
                 client_secret=settings.GATEWAY_OAUTH_CLIENT_SECRET,
             )
             bearer = token_response["access_token"]
-            if service == GATEWAY_TOKEN_SERVICE:
+            expires_in = token_response.get("expires_in", 3600)
+            # Portal and Slack both keep a gateway JWT under reserved services.
+            if service in RESERVED_SERVICE_IDS:
                 bearer = prefer_jwt_bearer(bearer, token_response.get("id_token"))
+                expires_in = expires_in_seconds(bearer, expires_in)
             await self.store_user_oauth_token(
                 user_id=user_id,
                 service=service,
                 access_token=bearer,
                 refresh_token=token_response.get("refresh_token", refresh_token),
-                expires_in=token_response.get("expires_in", 3600),
+                expires_in=expires_in,
             )
             return True
         except Exception as e:  # pylint: disable=broad-exception-caught
