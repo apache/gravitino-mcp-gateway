@@ -80,6 +80,14 @@ def prefer_jwt_bearer(access_token: str, id_token: Optional[str] = None) -> str:
     return access_token
 
 
+def coerce_expires_in(expires_in: Optional[Union[int, str]] = 3600) -> int:
+    """Provider ``expires_in`` as an int (Entra may return a JSON string)."""
+    try:
+        return int(3600 if expires_in is None else expires_in)
+    except (TypeError, ValueError):
+        return 3600
+
+
 def expires_in_seconds(
     bearer: str, expires_in: Optional[Union[int, str]] = 3600
 ) -> int:
@@ -96,10 +104,7 @@ def expires_in_seconds(
             exp = None
         if isinstance(exp, (int, float)):
             return max(int(exp) - int(time.time()), 0)
-    try:
-        return int(3600 if expires_in is None else expires_in)
-    except (TypeError, ValueError):
-        return 3600
+    return coerce_expires_in(expires_in)
 
 
 def token_expired(expires_at: Optional[datetime]) -> bool:
@@ -140,12 +145,12 @@ class TokenManager:
         service: str,
         access_token: str,
         refresh_token: Optional[str] = None,
-        expires_in: int = 3600,
+        expires_in: Union[int, str] = 3600,
     ):
         """Store, encrypted, a person's token for ``service``, replacing any before it.
 
         ``service`` is a server ID, or GATEWAY_TOKEN_SERVICE for their gateway
-        token. ``expires_in`` is in seconds.
+        token. ``expires_in`` is in seconds (int, or a provider string).
         """
         token_encryption = await get_token_encryption()
 
@@ -159,7 +164,8 @@ class TokenManager:
             "access_token_encrypted": access_token_encrypted,
             "refresh_token_encrypted": refresh_token_encrypted,
             # Some providers (e.g. Entra ID) return expires_in as a JSON string.
-            "expires_at": datetime.utcnow() + timedelta(seconds=int(expires_in)),
+            "expires_at": datetime.utcnow()
+            + timedelta(seconds=coerce_expires_in(expires_in)),
         }
         if self._update_stored(user_id, service, values):
             self.db.commit()
@@ -530,18 +536,19 @@ class TokenManager:
                 "hint": hint,
             }
 
+        expires_in = coerce_expires_in(result.get("expires_in", 3600))
         await self.store_user_oauth_token(
             user_id=user_id,
             service=service,
             access_token=result["access_token"],
             refresh_token=result.get("refresh_token"),  # Exchanges may not return one
-            expires_in=result.get("expires_in", 3600),
+            expires_in=expires_in,
         )
 
         return {
             "success": True,
             "message": f"Connected to {service} by token exchange (no additional login)",
-            "expires_in": result.get("expires_in", 3600),
+            "expires_in": expires_in,
         }
 
     async def _exchange_token(

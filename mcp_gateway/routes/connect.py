@@ -37,7 +37,7 @@ from ..config import settings
 from ..database import get_db
 from ..models import MCPCatalog, OAuthState, User
 from ..oauth.oidc_client import OIDCClient
-from ..oauth.token_manager import TokenManager
+from ..oauth.token_manager import TokenManager, coerce_expires_in
 from ..oauth_auth import get_user_from_bearer_token
 from ..pages import (
     expired_sign_in_page,
@@ -204,7 +204,7 @@ async def oauth_callback(
         service=service,
         access_token=token_response["access_token"],
         refresh_token=token_response.get("refresh_token"),
-        expires_in=token_response.get("expires_in", 3600),
+        expires_in=coerce_expires_in(token_response.get("expires_in", 3600)),
     )
 
     return message_page(
