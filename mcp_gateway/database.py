@@ -27,6 +27,7 @@ from typing import Any, Optional
 from sqlalchemy import URL, Engine, create_engine, event, make_url, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from .config import settings
 from .json_safe import json_safe, text_safe
@@ -154,6 +155,9 @@ def create_database_engine(database_url: str) -> Engine:
     # SQLAlchemy's query logging stays off.
     options = {"pool_pre_ping": True, "echo": False, "json_serializer": _to_json}
     if backend == "sqlite":
+        # In-memory SQLite must share a connection with the startup worker thread.
+        if url.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
         return create_engine(url, connect_args={"check_same_thread": False}, **options)
 
     options.update(

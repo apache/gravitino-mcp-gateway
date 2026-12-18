@@ -35,10 +35,11 @@ from . import VERSION, audit_file
 from .body_limit import BodySizeLimitMiddleware
 from .catalog_defaults import register_gravitino_mcp
 from .config import settings
-from .database import SessionLocal, create_tables, engine
+from .database import SessionLocal, engine
 from .gateway_keys import get_jwks
 from .log_filter import install_sensitive_data_filter
 from .metrics import setup_metrics
+from .migrate import ensure_schema
 from .oauth.oidc_client import OIDCClient
 from .pages import HOME
 from .purge import start_purge_task
@@ -77,9 +78,6 @@ for _name in (
 ):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
-# Create database tables
-create_tables(engine)
-
 # Log startup
 logger.info(
     "MCP Gateway starting up - Environment: %s, Debug: %s",
@@ -91,8 +89,10 @@ logger.info(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Application lifespan handler (replaces deprecated @app.on_event)."""
-    logger.info("MCP Gateway server ready - http://%s:%s", settings.HOST, settings.PORT)
     audit_file.check_directory()
+    await run_in_threadpool(
+        ensure_schema, engine, auto=settings.database_migration_mode == "auto"
+    )
     with SessionLocal() as db:
         register_gravitino_mcp(db)
     slack_task: asyncio.Task | None = None
@@ -111,6 +111,7 @@ async def lifespan(_app: FastAPI):
             bool(settings.SLACK_BOT_TOKEN),
             bool(settings.SLACK_APP_TOKEN),
         )
+    logger.info("MCP Gateway server ready - http://%s:%s", settings.HOST, settings.PORT)
     try:
         yield
     finally:
