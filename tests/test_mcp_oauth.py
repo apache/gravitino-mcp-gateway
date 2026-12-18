@@ -156,11 +156,16 @@ def test_a_person_who_is_not_an_admin_cannot_connect_to_an_admin_only_server(
             {"audience": "gravitino", "oauth_scopes": "gravitino:read"},
             "openid profile email offline_access gravitino:read",
         ),
-        # Entra issues a token for one app at a time, so the gateway asks for the server's.
+        # Entra issues a token for one app at a time; same scope form as OBO.
         (
             "azure",
             {"audience": "gravitino-app-id"},
-            "api://gravitino-app-id/.default offline_access",
+            "gravitino-app-id/.default offline_access",
+        ),
+        (
+            "azure",
+            {"audience": "gravitino-app-id", "oauth_scopes": "api://custom/.default"},
+            "api://custom/.default offline_access",
         ),
     ],
 )

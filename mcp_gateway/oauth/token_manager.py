@@ -64,6 +64,19 @@ def coerce_expires_in(expires_in: Optional[Union[int, str]] = 3600) -> int:
         return 3600
 
 
+def entra_resource_scope(audience: str, oauth_scopes: Optional[str] = None) -> str:
+    """Entra scope for a resource audience (On-Behalf-Of and Azure connect).
+
+    Prefer ``oauth_scopes`` when set. Otherwise ``{audience}/.default`` without
+    forcing an ``api://`` prefix — bare client ids match common Gravitino
+    ``serviceAudience`` values. Set audience or ``oauth_scopes`` to an
+    ``api://…`` form when that claim shape is required.
+    """
+    if oauth_scopes:
+        return oauth_scopes
+    return f"{audience}/.default"
+
+
 def token_expired(expires_at: Optional[datetime]) -> bool:
     """Whether a token that expires at ``expires_at`` should no longer be used."""
     return expires_at is not None and datetime.utcnow() >= expires_at - EXPIRY_LEEWAY
@@ -507,10 +520,7 @@ class TokenManager:
     ) -> Dict[str, Any]:
         """Exchange the user's gateway token for a token for ``mcp``."""
         if on_behalf_of:
-            # Do not force an api:// prefix: Gravitino serviceAudience is often
-            # the bare client id, and Entra returns aud matching the scope form.
-            # Operators that need api://… set audience or oauth_scopes that way.
-            target_scope = mcp.oauth_scopes or f"{mcp.audience}/.default"
+            target_scope = entra_resource_scope(mcp.audience, mcp.oauth_scopes)
             logger.info(
                 "On-Behalf-Of exchange: service=%s, scope=%s",
                 mcp.service_id,

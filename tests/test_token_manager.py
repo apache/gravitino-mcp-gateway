@@ -37,6 +37,7 @@ from mcp_gateway.oauth.token_encryption import TokenEncryption
 from mcp_gateway.oauth.token_manager import (
     TokenManager,
     coerce_expires_in,
+    entra_resource_scope,
 )
 
 TOKEN_ENDPOINT = "https://mcp.example.com/v1/token"
@@ -48,6 +49,21 @@ def test_coerce_expires_in_turns_provider_strings_into_ints():
     assert coerce_expires_in("1200") == 1200
     assert isinstance(coerce_expires_in("1200"), int)
     assert coerce_expires_in(None) == 3600
+
+
+@pytest.mark.parametrize(
+    "audience, oauth_scopes, expected",
+    [
+        ("app-123", None, "app-123/.default"),
+        ("app-123", "api://custom/.default", "api://custom/.default"),
+        ("api://app-123", None, "api://app-123/.default"),
+    ],
+    ids=["bare-audience", "explicit-scopes", "api-audience"],
+)
+def test_entra_resource_scope_does_not_force_an_api_prefix(
+    audience, oauth_scopes, expected
+):
+    assert entra_resource_scope(audience, oauth_scopes) == expected
 
 
 class _FakeAsyncClient:

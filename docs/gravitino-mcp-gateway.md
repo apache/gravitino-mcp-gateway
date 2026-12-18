@@ -109,7 +109,7 @@ The main settings are:
 | `ADMIN_EMAILS` | More admins, by email. Comma-separated. |
 | `USER_ID_CLAIM` | The claim that names people, `email` by default. |
 | `GRAVITINO_MCP_URL` | The Gravitino MCP server, registered as `gravitino` and open to everyone. |
-| `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. |
+| `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. With `TOKEN_EXCHANGE_STYLE=entra_obo`, the default scope is `{audience}/.default` (no forced `api://` prefix). Set the catalog `oauth_scopes` or an `api://…` audience when Entra must issue that claim shape. |
 | `CORS_ALLOWED_ORIGINS` | Origins that may call the gateway's API from a browser. Comma-separated. |
 | `DATABASE_URL` | The database. MySQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
@@ -210,7 +210,7 @@ people, the choices are:
 | Settings | What the MCP server receives |
 | --- | --- |
 | `"auth_type": "oauth"`, `"auto_sso_enabled": true`, and the gateway's `JWT_AUDIENCE` or `GATEWAY_OAUTH_CLIENT_ID` as `"audience"` | The person's own token: the one stored at their latest sign-in to the gateway or the CLI, or else the token on the call. Use it for servers that accept the same tokens as the gateway, such as Gravitino's. The token is valid at the gateway too, so the server could call the gateway as the person: give this audience only to servers you trust as much as the gateway. |
-| The same, with the server's audience | A token for that audience, which the gateway exchanges for the person's own (RFC 8693, or Entra's on-behalf-of flow). `oauth_scopes` asks for particular scopes. |
+| The same, with the server's audience | A token for that audience, which the gateway exchanges for the person's own (RFC 8693, or Entra's on-behalf-of flow). `oauth_scopes` asks for particular scopes. For Entra OBO and Azure single-sign-on connect, the default scope is `{audience}/.default` without forcing `api://`; set `oauth_scopes` or an `api://…` audience when needed. |
 | `"auth_type": "oauth"`, `"auto_sso_enabled": false` | A token from the server's own sign-in, which each person connects once. |
 | `"auth_type": "passthrough"` | A token the gateway signs for each call, with `iss` `gravitino-mcp-gateway`, `aud` the server ID, `sub` the person's name, their `email`, `name` and `preferred_username`, and `principal_type`, `person` or `service_account`. It expires after 15 minutes. The server checks it against `<gateway>/.well-known/jwks.json`. |
 | `"auth_type": "basic"`, `basic_auth_username`, `basic_auth_password` | The same user name and password, whoever calls. |
