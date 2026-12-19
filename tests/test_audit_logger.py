@@ -17,6 +17,7 @@
 
 """What an audit row records about a call (mcp_gateway.audit)."""
 
+import json
 from unittest.mock import patch
 
 import httpx
@@ -199,6 +200,51 @@ async def test_secret_arguments_never_reach_the_audit_row(db_session, regular_us
         "Password": "[redacted]",
         "nested": [{"api_key": "[redacted]"}],
     }
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_deep_arguments_still_leave_an_audit_row(
+    db_session, regular_user, failed
+):
+    nested = json.loads("[" * 600 + "]" * 600)
+    params = {"deep": nested, "token": "secret", "name": "query"}
+
+    async def call():
+        async with AuditLogger.track_tool_call(
+            db_session, regular_user, "trino", "query", request_params=params
+        ) as tracker:
+            if failed:
+                raise ValueError("failed")
+            tracker.set_response({})
+
+    if failed:
+        with pytest.raises(ValueError, match="failed"):
+            await call()
+    else:
+        await call()
+
+    row = db_session.query(AuditLog).one()
+    assert row.status == ("error" if failed else "success")
+    assert row.request_params["name"] == "query"
+    assert row.request_params["token"] == "[redacted]"
+    assert "secret" not in str(row.request_params)
+    assert params["token"] == "secret"
+    assert params["deep"] is nested
+
+    # A deep call must not leave the session unusable for the next call.
+    await _log(db_session, regular_user, request_params={"name": "next"})
+    assert db_session.query(AuditLog).count() == 2
+
+
+async def test_only_the_overdeep_subtree_is_truncated(db_session, regular_user):
+    nested = {"child": {"password": "hidden"}, "name": "last", "token": "secret"}
+    for _ in range(62):
+        nested = [nested]
+    row = await _log(db_session, regular_user, request_params={"a": nested})
+    saved = row.request_params["a"]
+    for _ in range(62):
+        saved = saved[0]
+    assert saved == {"child": "[truncated]", "name": "last", "token": "[redacted]"}
 
 
 async def test_an_oversized_payload_keeps_a_preview(
