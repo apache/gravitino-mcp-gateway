@@ -43,6 +43,8 @@ ERROR_MESSAGE_LENGTH = 10_000
 # Longest tool arguments or response kept whole; longer ones keep a preview.
 PAYLOAD_LENGTH = 10_000
 _PREVIEW_LENGTH = 1_000
+# Leave room for both the recursive walk and the database's JSON encoder.
+_MAX_REDACTION_DEPTH = 64
 # Arguments with these names hold secrets, which the audit log never keeps.
 _SECRET_KEY = re.compile(
     r"pass(word|wd)?|secret|token|authorization|api[_-]?key|credential", re.I
@@ -87,19 +89,21 @@ def _fit(column: str, value: Any) -> Optional[str]:
     return str(value)[:length]
 
 
-def _redacted(value: Any) -> Any:
-    """``value`` with the values of secret-looking keys replaced, at any depth."""
+def _redacted(value: Any, depth: int = 0) -> Any:
+    """Redact secret-looking keys and truncate overly deep argument subtrees."""
+    if depth >= _MAX_REDACTION_DEPTH and isinstance(value, (dict, list)):
+        return "[truncated]"
     if isinstance(value, dict):
         return {
             key: (
                 "[redacted]"
                 if isinstance(key, str) and _SECRET_KEY.search(key)
-                else _redacted(item)
+                else _redacted(item, depth + 1)
             )
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_redacted(item) for item in value]
+        return [_redacted(item, depth + 1) for item in value]
     return value
 
 
