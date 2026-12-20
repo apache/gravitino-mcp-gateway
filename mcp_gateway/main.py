@@ -325,6 +325,17 @@ async def health_check():
     return JSONResponse({"status": "unhealthy"}, status_code=503)
 
 
+@app.get("/health/live")
+async def liveness_check():
+    """Whether the process answers at all; never touches the database.
+
+    A liveness probe on /health would restart every replica during a database
+    outage, which cannot help: the replicas recover by themselves when the
+    database returns, and /health keeps them out of rotation until then.
+    """
+    return {"status": "healthy"}
+
+
 if __name__ == "__main__":
     uvicorn.run(
         "mcp_gateway.main:app",

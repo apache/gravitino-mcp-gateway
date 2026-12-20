@@ -248,6 +248,32 @@ def test_health_fails_when_the_database_is_unreachable(client):
     assert resp.status_code == 503
 
 
+def test_liveness_reveals_nothing_and_is_neither_cached_nor_framed(client):
+    resp = client.get("/health/live")
+
+    assert resp.json() == {"status": "healthy"}
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["x-frame-options"] == "DENY"
+
+
+def test_liveness_needs_no_credentials(client):
+    client.headers.pop("authorization", None)
+
+    assert client.get("/health/live").status_code == 200
+
+
+def test_liveness_holds_while_the_database_is_unreachable(client):
+    """A database outage must not restart the gateway; /health takes it out of rotation."""
+    with patch(
+        "mcp_gateway.main.SessionLocal", side_effect=OperationalError("", {}, None)
+    ):
+        live = client.get("/health/live")
+        ready = client.get("/health")
+
+    assert live.status_code == 200
+    assert ready.status_code == 503
+
+
 @pytest.mark.parametrize(
     "allowed,origin,expected",
     [
