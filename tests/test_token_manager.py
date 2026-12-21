@@ -34,11 +34,36 @@ from mcp_gateway.config import settings
 from mcp_gateway.models import MCPCatalog, OAuthToken
 from mcp_gateway.oauth import mcp_oauth_discovery
 from mcp_gateway.oauth.token_encryption import TokenEncryption
-from mcp_gateway.oauth.token_manager import TokenManager
+from mcp_gateway.oauth.token_manager import (
+    TokenManager,
+    coerce_expires_in,
+    entra_resource_scope,
+)
 
 TOKEN_ENDPOINT = "https://mcp.example.com/v1/token"
 
 # ---------------------------------------------------------------- helpers
+
+
+def test_coerce_expires_in_turns_provider_strings_into_ints():
+    assert coerce_expires_in("1200") == 1200
+    assert isinstance(coerce_expires_in("1200"), int)
+    assert coerce_expires_in(None) == 3600
+
+
+@pytest.mark.parametrize(
+    "audience, oauth_scopes, expected",
+    [
+        ("app-123", None, "app-123/.default"),
+        ("app-123", "api://custom/.default", "api://custom/.default"),
+        ("api://app-123", None, "api://app-123/.default"),
+    ],
+    ids=["bare-audience", "explicit-scopes", "api-audience"],
+)
+def test_entra_resource_scope_does_not_force_an_api_prefix(
+    audience, oauth_scopes, expected
+):
+    assert entra_resource_scope(audience, oauth_scopes) == expected
 
 
 class _FakeAsyncClient:
@@ -240,6 +265,19 @@ class TestStorage:
             timedelta(seconds=50)
             < expires_at - datetime.utcnow()
             < timedelta(seconds=70)
+        )
+
+    async def test_a_string_expires_in_is_accepted(self, tm, db_session, regular_user):
+        """Entra ID may return expires_in as a JSON string."""
+        await tm.store_user_oauth_token(
+            regular_user.id, "trino", "access", expires_in="90"
+        )
+
+        expires_at = _row(db_session, regular_user.id, "trino").expires_at
+        assert (
+            timedelta(seconds=80)
+            < expires_at - datetime.utcnow()
+            < timedelta(seconds=100)
         )
 
 
@@ -738,7 +776,7 @@ class TestConnectMcpWithObo:
     @pytest.mark.parametrize(
         "scopes, target_scope",
         [
-            (None, "api://app-123/.default"),
+            (None, "app-123/.default"),
             ("api://custom/.default", "api://custom/.default"),
         ],
         ids=["servers-app", "configured-scopes"],
@@ -760,6 +798,20 @@ class TestConnectMcpWithObo:
         assert exchange.call_args.kwargs["user_access_token"] == "gateway-token"
         row = _row(db_session, regular_user.id, "svc")
         assert encryption.decrypt(row.access_token_encrypted) == "obo-token"
+
+    async def test_on_behalf_of_returns_expires_in_as_an_int_when_the_provider_sends_a_string(
+        self, tm, db_session, regular_user, entra_obo
+    ):
+        _catalog(db_session, audience="app-123")
+        tm.oidc_client.exchange_token_on_behalf_of = MagicMock(
+            return_value={"access_token": "obo-token", "expires_in": "1200"}
+        )
+
+        result = await tm.connect_mcp_with_obo(regular_user.id, "svc", "gateway-token")
+
+        assert result["success"] is True
+        assert result["expires_in"] == 1200
+        assert isinstance(result["expires_in"], int)
 
     async def test_entra_uses_on_behalf_of_by_default(
         self, tm, db_session, regular_user, monkeypatch

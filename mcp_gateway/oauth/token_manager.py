@@ -24,7 +24,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import httpx
 import requests
@@ -54,6 +54,27 @@ EXPIRY_LEEWAY = timedelta(seconds=60)
 # does the same across replicas. Providers that rotate refresh tokens reject
 # the second use of one, and may revoke the person's session.
 _refresh_locks: Dict[tuple, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def coerce_expires_in(expires_in: Optional[Union[int, str]] = 3600) -> int:
+    """Provider ``expires_in`` as an int (Entra may return a JSON string)."""
+    try:
+        return int(3600 if expires_in is None else expires_in)
+    except (TypeError, ValueError):
+        return 3600
+
+
+def entra_resource_scope(audience: str, oauth_scopes: Optional[str] = None) -> str:
+    """Entra scope for a resource audience (On-Behalf-Of and Azure connect).
+
+    Prefer ``oauth_scopes`` when set. Otherwise ``{audience}/.default`` without
+    forcing an ``api://`` prefix — bare client ids match common Gravitino
+    ``serviceAudience`` values. Set audience or ``oauth_scopes`` to an
+    ``api://…`` form when that claim shape is required.
+    """
+    if oauth_scopes:
+        return oauth_scopes
+    return f"{audience}/.default"
 
 
 def token_expired(expires_at: Optional[datetime]) -> bool:
@@ -94,12 +115,12 @@ class TokenManager:
         service: str,
         access_token: str,
         refresh_token: Optional[str] = None,
-        expires_in: int = 3600,
+        expires_in: Union[int, str] = 3600,
     ):
         """Store, encrypted, a person's token for ``service``, replacing any before it.
 
         ``service`` is a server ID, or GATEWAY_TOKEN_SERVICE for their gateway
-        token. ``expires_in`` is in seconds.
+        token. ``expires_in`` is in seconds (int, or a provider string).
         """
         token_encryption = await get_token_encryption()
 
@@ -112,7 +133,9 @@ class TokenManager:
         values = {
             "access_token_encrypted": access_token_encrypted,
             "refresh_token_encrypted": refresh_token_encrypted,
-            "expires_at": datetime.utcnow() + timedelta(seconds=expires_in),
+            # Some providers (e.g. Entra ID) return expires_in as a JSON string.
+            "expires_at": datetime.utcnow()
+            + timedelta(seconds=coerce_expires_in(expires_in)),
         }
         if self._update_stored(user_id, service, values):
             self.db.commit()
@@ -477,18 +500,19 @@ class TokenManager:
                 "hint": hint,
             }
 
+        expires_in = coerce_expires_in(result.get("expires_in", 3600))
         await self.store_user_oauth_token(
             user_id=user_id,
             service=service,
             access_token=result["access_token"],
             refresh_token=result.get("refresh_token"),  # Exchanges may not return one
-            expires_in=result.get("expires_in", 3600),
+            expires_in=expires_in,
         )
 
         return {
             "success": True,
             "message": f"Connected to {service} by token exchange (no additional login)",
-            "expires_in": result.get("expires_in", 3600),
+            "expires_in": expires_in,
         }
 
     async def _exchange_token(
@@ -496,7 +520,7 @@ class TokenManager:
     ) -> Dict[str, Any]:
         """Exchange the user's gateway token for a token for ``mcp``."""
         if on_behalf_of:
-            target_scope = mcp.oauth_scopes or f"api://{mcp.audience}/.default"
+            target_scope = entra_resource_scope(mcp.audience, mcp.oauth_scopes)
             logger.info(
                 "On-Behalf-Of exchange: service=%s, scope=%s",
                 mcp.service_id,

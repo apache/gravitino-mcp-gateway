@@ -37,7 +37,7 @@ from ..config import settings
 from ..database import get_db
 from ..models import MCPCatalog, OAuthState, User
 from ..oauth.oidc_client import OIDCClient
-from ..oauth.token_manager import TokenManager
+from ..oauth.token_manager import TokenManager, entra_resource_scope
 from ..oauth_auth import get_user_from_bearer_token
 from ..pages import (
     expired_sign_in_page,
@@ -113,8 +113,8 @@ async def initiate_oauth(
         if mcp.oauth_scopes:
             scope = f"{scope} {mcp.oauth_scopes}"
     elif mcp.audience and mcp.audience != settings.GATEWAY_OAUTH_CLIENT_ID:
-        # Entra issues a token for one app at a time, so ask for the server's app.
-        scope = f"api://{mcp.audience}/.default offline_access"
+        # Entra issues a token for one app at a time; same scope form as OBO.
+        scope = f"{entra_resource_scope(mcp.audience, mcp.oauth_scopes)} offline_access"
 
     # One callback for every server; the state names the server.
     redirect_uri = f"{settings.GATEWAY_BASE_URL}/auth/oauth/callback"

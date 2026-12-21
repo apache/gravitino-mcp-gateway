@@ -576,8 +576,9 @@ def test_refreshing_stores_the_persons_new_token_and_keeps_the_refresh_token(
     client, regular_user, token_manager, provider_refresh, claims
 ):
     """Providers may not rotate the refresh token; dropping it would sign the person out."""
+    access = _provider_token(**claims)
     provider_refresh.return_value = {
-        "access_token": _provider_token(**claims),
+        "access_token": access,
         "expires_in": 1200,
     }
 
@@ -587,12 +588,35 @@ def test_refreshing_stores_the_persons_new_token_and_keeps_the_refresh_token(
     body = resp.json()
     assert (body["token_type"], body["expires_in"]) == ("Bearer", 1200)
     assert body["refresh_token"] == "old-refresh"
+    assert body["access_token"] == access
     stored = token_manager.store_user_oauth_token.await_args.kwargs
     assert (stored["user_id"], stored["service"], stored["refresh_token"]) == (
         regular_user.id,
         "gateway",
         "old-refresh",
     )
+    assert stored["access_token"] == access
+
+
+def test_refreshing_returns_expires_in_as_an_int_when_the_provider_sends_a_string(
+    client, regular_user, token_manager, provider_refresh
+):
+    """Entra may return expires_in as a JSON string; CLI clients need an int."""
+    access = _provider_token(email=REGULAR_EMAIL)
+    provider_refresh.return_value = {
+        "access_token": access,
+        "expires_in": "1200",
+    }
+
+    resp = client.post(REFRESH_URL, json={"refresh_token": "old-refresh"})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["access_token"] == access
+    assert body["expires_in"] == 1200
+    assert isinstance(body["expires_in"], int)
+    stored = token_manager.store_user_oauth_token.await_args.kwargs
+    assert stored["expires_in"] == 1200
 
 
 @pytest.mark.parametrize(
