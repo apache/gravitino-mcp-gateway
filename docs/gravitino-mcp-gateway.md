@@ -144,7 +144,9 @@ Also:
   records the callers' addresses rather than the load balancer's.
 - Keep `/metrics` and the Gravitino MCP server off the public network. The gateway does not
   authenticate `/metrics`, and only it should reach the MCP server.
-- `GET /health` answers 200 while the gateway can reach its database, and 503 otherwise.
+- `GET /health` answers 200 while the gateway can reach its database, and 503 otherwise. Use it for
+  readiness. `GET /health/live` answers 200 whenever the process can answer and never checks the
+  database. Use it for liveness, so that a database outage does not restart every replica.
 
 ### Tokens and audiences
 

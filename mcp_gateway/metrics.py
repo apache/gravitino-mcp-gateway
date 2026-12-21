@@ -202,7 +202,7 @@ def setup_metrics(
     instrumentator = Instrumentator(
         should_group_status_codes=True,
         should_ignore_untemplated=True,
-        excluded_handlers=["/metrics", "/health"],
+        excluded_handlers=["/metrics", "/health", "/health/live"],
     )
     instrumentator.add(
         metrics.default(
