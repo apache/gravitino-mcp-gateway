@@ -708,7 +708,9 @@ async def test_a_service_account_token_that_fails_a_check_is_refused(
     assert await authenticate(token, WORKLOAD_HEADERS) is None
 
 
-@pytest.mark.parametrize("gone", ["deactivated", "deleted"])
+@pytest.mark.parametrize(
+    "gone", ["deactivated", pytest.param("deleted", marks=pytest.mark.orphans)]
+)
 async def test_a_registration_without_an_active_account_authenticates_no_one(
     authenticate, db_session, service_account, sa_credentials, trusted_jwks, gone
 ):

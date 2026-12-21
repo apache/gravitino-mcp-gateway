@@ -35,7 +35,7 @@ from . import VERSION
 from .body_limit import BodySizeLimitMiddleware
 from .catalog_defaults import register_gravitino_mcp
 from .config import settings
-from .database import Base, SessionLocal, engine
+from .database import SessionLocal, create_tables, engine
 from .gateway_keys import get_jwks
 from .log_filter import install_sensitive_data_filter
 from .metrics import setup_metrics
@@ -78,7 +78,7 @@ for _name in (
     logging.getLogger(_name).setLevel(logging.WARNING)
 
 # Create database tables
-Base.metadata.create_all(bind=engine)
+create_tables(engine)
 
 # Log startup
 logger.info(

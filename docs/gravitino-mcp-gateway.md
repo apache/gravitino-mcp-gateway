@@ -54,8 +54,8 @@ person's own token, or one exchanged for Gravitino, so each call runs as that pe
 - Python 3.11 or later, or Docker.
 - HTTPS in front of the gateway. Its session and sign-in cookies use the `__Host-` prefix, which
   browsers accept only over HTTPS and, in recent Chrome and Firefox, on `http://localhost`.
-- A database: SQLite by default, or MySQL through `DATABASE_URL`. Other databases, such as
-  PostgreSQL, are not supported yet.
+- A database: SQLite by default, or MySQL or PostgreSQL (12 to 16) through `DATABASE_URL`. See
+  [Use PostgreSQL](#use-postgresql).
 
 ## Run the gateway
 
@@ -111,7 +111,7 @@ The main settings are:
 | `GRAVITINO_MCP_URL` | The Gravitino MCP server, registered as `gravitino` and open to everyone. |
 | `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. With `TOKEN_EXCHANGE_STYLE=entra_obo`, the default scope is `{audience}/.default` (no forced `api://` prefix). Set the catalog `oauth_scopes` or an `api://…` audience when Entra must issue that claim shape. |
 | `CORS_ALLOWED_ORIGINS` | Origins that may call the gateway's API from a browser. Comma-separated. |
-| `DATABASE_URL` | The database. MySQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
+| `DATABASE_URL` | The database. MySQL and PostgreSQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
 | `MCP_TOOL_FILTERS` | The tools each MCP server exposes. See [Tool filters](#tool-filters). |
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
@@ -134,10 +134,10 @@ Also:
 - Run a release of the image, such as `apache/gravitino-mcp-gateway:0.1.0`, rather than `latest`,
   and the same release on every replica.
 - Keep `JWT_SECRET_KEY`, the encryption key and the signing key stable and secret, and give every
-  replica the same ones and the same MySQL database. Generate an encryption key with
+  replica the same ones and the same MySQL or PostgreSQL database. Generate an encryption key with
   `python -c "import base64, os; print(base64.b64encode(os.urandom(32)).decode())"`, and a
   signing key with `openssl genrsa -out signing-key.pem 2048`.
-- Use MySQL, or mount a volume at `/opt/mcp-gateway/data`, where the image keeps its SQLite
+- Use MySQL or PostgreSQL, or mount a volume at `/opt/mcp-gateway/data`, where the image keeps its SQLite
   database: the container's own files are lost with it. The gateway runs as uid 1000 in group 0,
   so a host directory mounted there must be writable by one of them.
 - Behind a load balancer, set `FORWARDED_ALLOW_IPS` to its addresses, so that the audit log
@@ -147,6 +147,34 @@ Also:
 - `GET /health` answers 200 while the gateway can reach its database, and 503 otherwise. Use it for
   readiness. `GET /health/live` answers 200 whenever the process can answer and never checks the
   database. Use it for liveness, so that a database outage does not restart every replica.
+
+### Use PostgreSQL
+
+The gateway can share a PostgreSQL server with Gravitino. Give it a database and a user of its own,
+so that neither can read the other's tables:
+
+```sql
+CREATE USER mcp_gateway WITH PASSWORD '<password>';
+CREATE DATABASE mcp_gateway OWNER mcp_gateway;
+REVOKE CONNECT ON DATABASE mcp_gateway FROM PUBLIC;
+```
+
+PostgreSQL lets every user connect to a new database, so revoke `CONNECT` on Gravitino's database
+from `PUBLIC` too, after granting it to Gravitino's own user.
+
+Then point the gateway at it. The gateway creates its tables when it starts:
+
+```text
+DATABASE_URL=postgresql://mcp_gateway:<password>@postgresql.example.com:5432/mcp_gateway
+```
+
+- Percent-encode special characters in the password, such as `%40` for `@`.
+- Set TLS with `DATABASE_SSL_MODE` and `DATABASE_SSL_CA`, not with `sslmode` in the URL. For a
+  server without TLS, set `DATABASE_SSL_MODE=DISABLED`.
+- Each replica opens up to 20 connections by default, and PostgreSQL allows 100 in all, which
+  Gravitino's connections count towards. Lower `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW`, or
+  raise `max_connections`, to fit.
+- The gateway doesn't move data from SQLite or MySQL to PostgreSQL.
 
 ### Tokens and audiences
 
