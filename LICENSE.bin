@@ -258,6 +258,7 @@
    This product bundles various third-party components under the
    MIT license.
 
+   alembic
    annotated-doc
    annotated-types
    anyio
@@ -270,6 +271,7 @@
    h11
    httptools
    jmespath
+   mako
    msal
    msal-extensions
    pydantic

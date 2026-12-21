@@ -61,10 +61,13 @@ person's own token, or one exchanged for Gravitino, so each call runs as that pe
 
 Run the gateway's image from Docker Hub. To install it from PyPI and run it without Docker, follow
 the [README](https://github.com/apache/gravitino-mcp-gateway/blob/main/README.md).
+Run the one-off migration in [Database setup and upgrades](#database-setup-and-upgrades) before
+starting the production gateway for the first time or deploying a new release.
 
 ```shell
 docker run -d -p 8000:8000 --env-file gateway.env \
   -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
+  -v gateway-data:/opt/mcp-gateway/data \
   apache/gravitino-mcp-gateway:latest
 ```
 
@@ -112,6 +115,7 @@ The main settings are:
 | `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. |
 | `CORS_ALLOWED_ORIGINS` | Origins that may call the gateway's API from a browser. Comma-separated. |
 | `DATABASE_URL` | The database. MySQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
+| `DATABASE_MIGRATION_MODE` | `verify` requires the installed release's schema revision before startup and is the default in production. `auto` applies pending migrations at startup and is the default outside production. On MySQL, replicas starting together take a database lock so only one migrates; SQLite serves one process, so with several Uvicorn workers use the migration job and `verify`. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
 | `MCP_TOOL_FILTERS` | The tools each MCP server exposes. See [Tool filters](#tool-filters). |
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
@@ -197,6 +201,54 @@ USER_ID_CLAIM=preferred_username
 Pick a claim that people cannot change themselves. The names can still differ from Gravitino's if
 Gravitino also maps principals (`principalMapper`), or if another account already has the name,
 in which case the gateway names the person by their email.
+
+## Database setup and upgrades
+
+For a new deployment, point `DATABASE_URL` at an empty MySQL database or a persistent SQLite
+file. MySQL's database must already exist. Run the migration command from the release you will
+deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
+
+Follow these steps to upgrade an existing 0.1.0 or later deployment.
+
+1. Stop all gateway processes that use the database. Back up the SQLite file or take a
+   MySQL backup and verify that it can be restored. Keep the existing token encryption key so
+   the new release can read stored tokens.
+2. Run **one** migration job from the target release with schema modification privileges. Use the
+   same database and configuration as the gateway, including the same SQLite file or volume.
+   The command records a matching unversioned 0.1.0 schema in `alembic_version`, preserves its
+   rows, and then applies any newer revisions. A partial or changed 0.1.0 schema stops the
+   migration for investigation.
+3. After the command succeeds, start the target release with `DATABASE_MIGRATION_MODE=verify`
+   and check `/health`. For deployments with multiple replicas or workers, run the migration as
+   a single pre-rollout job and use `verify` for every gateway process.
+
+With a PyPI install, activate the environment for the target release. Use the same `.env` file
+or exported variables as the gateway. If the SQLite path is relative, use the gateway's working
+directory when running the command.
+
+```sh
+python -m mcp_gateway.migrate
+DATABASE_MIGRATION_MODE=verify uvicorn mcp_gateway.main:app
+```
+
+With Docker, use the same image tag and mounts for the migration and the gateway. In this example,
+`gateway-data` is the volume that holds the SQLite database. Use your existing volume or bind mount
+when upgrading an installation. If 0.1.0 wrote SQLite into the container's writable layer, use
+`docker cp` to copy `/opt/mcp-gateway/data/` out of the stopped container before removing it.
+Mount the copied directory at `/opt/mcp-gateway/data` for both the migration job and the gateway.
+
+```sh
+docker run --rm --env-file gateway.env \
+  -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
+  -v gateway-data:/opt/mcp-gateway/data \
+  --entrypoint /opt/mcp-gateway/.venv/bin/python \
+  apache/gravitino-mcp-gateway:latest -m mcp_gateway.migrate
+```
+
+If a migration fails, keep the gateway stopped and inspect the error. On SQLite, the failed
+migration is rolled back and the database is left as it was. MySQL commits each schema change as
+it runs, so a failed migration can leave the database partially changed: restore the verified
+backup before retrying or restarting the previous release.
 
 ## Register MCP servers
 
@@ -518,5 +570,3 @@ The gateway uses Slack only when these settings are set:
 - The gateway answers `initialize` itself and offers only tools, so clients don't see a server's
   prompts or resources.
 - The CLI's proxy doesn't start at login on Windows.
-- The database schema is created at startup but not migrated between releases: a release that
-  changes it needs a new database.
