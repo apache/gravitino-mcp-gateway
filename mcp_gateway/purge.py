@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Deletes rows that have expired, and audit rows older than AUDIT_RETENTION_DAYS.
+"""Deletes rows that have expired, and old audit rows and files.
 
 Anyone can start a device sign-in or a connect flow, so their rows would
 otherwise pile up.
@@ -28,6 +28,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from . import audit_file
 from .config import settings
 from .database import SessionLocal
 from .models import AuditLog, DeviceCode, OAuthState, SlackTokenApproval
@@ -77,9 +78,10 @@ def purge_expired_rows(db: Optional[Session] = None) -> int:
 async def _purge_loop() -> None:
     while True:
         await asyncio.to_thread(purge_expired_rows)
+        await asyncio.to_thread(audit_file.tidy)
         await asyncio.sleep(PURGE_INTERVAL.total_seconds())
 
 
 def start_purge_task() -> asyncio.Task:
-    """Start the background task that deletes expired rows."""
+    """Start the background task that deletes expired rows and old audit files."""
     return asyncio.create_task(_purge_loop())
