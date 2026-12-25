@@ -25,6 +25,8 @@ over the wire. Nothing in the gateway is mocked.
 import base64
 import json
 import os
+import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -32,8 +34,10 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+import httpx
 import jwt
 import pytest
+import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
@@ -320,3 +324,130 @@ def test_a_call_survives_a_restart_of_gravitinos_mcp_server(
 
     assert _answer(resp)["result"] == result
     assert [called for called, _ in gravitino_mcp.calls].count("initialize") == 2
+
+
+@pytest.fixture(name="live_gateway")
+def fixture_live_gateway(gateway, db_session, provider, monkeypatch):
+    """Expose the same test gateway on loopback for the Inspector subprocess."""
+    if os.getenv("MCP_GATEWAY_INSPECTOR_TEST") != "1":
+        pytest.skip("Set MCP_GATEWAY_INSPECTOR_TEST=1 with mcp-inspector on PATH")
+
+    register_gravitino_mcp(db_session)
+    for tool in TOOLS:
+        monkeypatch.setitem(tool, "inputSchema", {"type": "object", "properties": {}})
+
+    # TestClient already owns the app's lifespan. Bind once to avoid port races.
+    config = uvicorn.Config(
+        gateway.app, lifespan="off", log_config=None, access_log=False
+    )
+    server = uvicorn.Server(config)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        base = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setattr(settings, "GATEWAY_BASE_URL", base)
+        thread = threading.Thread(target=server.run, args=([listener],), daemon=True)
+        thread.start()
+        try:
+            yield f"{base}/mcp/gravitino", _issue_token(provider.url, GATEWAY_CLIENT_ID)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+@pytest.mark.integration
+def test_inspector_can_list_and_call_tools(live_gateway):
+    url, token = live_gateway
+
+    def inspect(method, *args):
+        result = subprocess.run(
+            [
+                "mcp-inspector",
+                "--cli",
+                url,
+                "--transport",
+                "http",
+                "--header",
+                f"Authorization: Bearer {token}",
+                "--format",
+                "json",
+                "--method",
+                method,
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["result"]
+
+    handshake = inspect("initialize")
+    assert "tools" in handshake["capabilities"]
+    assert handshake["protocolVersion"] == mcp_upstream.MCP_PROTOCOL_VERSION
+    assert [tool["name"] for tool in inspect("tools/list")["tools"]] == [
+        "list_of_catalogs"
+    ]
+    result = inspect("tools/call", "--tool-name", "list_of_catalogs")
+    assert result["content"] == [{"type": "text", "text": "[]"}]
+    assert not result.get("isError")
+
+
+@pytest.mark.integration
+def test_http_discovery_and_session_expiry(live_gateway, provider, monkeypatch):
+    url, token = live_gateway
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": mcp_upstream.MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    }
+    with httpx.Client(
+        headers={"Accept": "application/json, text/event-stream"}
+    ) as client:
+        challenge = client.post(url, json=initialize)
+        assert challenge.status_code == 401
+        metadata = f"{settings.GATEWAY_BASE_URL}/.well-known/oauth-protected-resource"
+        assert (
+            f'resource_metadata="{metadata}"' in challenge.headers["www-authenticate"]
+        )
+        assert client.get(metadata).json()["authorization_servers"] == [provider.url]
+
+        client.headers["Authorization"] = f"Bearer {token}"
+
+        def start_session():
+            reply = client.post(url, json=initialize)
+            reply.raise_for_status()
+            client.headers["Mcp-Session-Id"] = reply.headers["Mcp-Session-Id"]
+            notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            assert client.post(url, json=notification).status_code == 202
+
+        # Issue an already expired session instead of waiting for its 24-hour TTL.
+        with monkeypatch.context() as patch:
+            patch.setattr(mcp_server, "_SESSION_TTL", -1)
+            start_session()
+        call = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "list_of_catalogs", "arguments": {}},
+        }
+        assert client.post(url, json=call).status_code == 404
+        start_session()
+        response = client.post(url, json=call)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        message = _answer(response)
+        assert message["id"] == call["id"]
+        assert message["result"]["content"] == [{"type": "text", "text": "[]"}]
+
+        # Inspector checks tools/list locally and never sends an unlisted tool.
+        call["id"] = 3
+        call["params"]["name"] = "drop_catalog"
+        refused = client.post(url, json=call).json()
+        assert refused["id"] == call["id"]
+        assert refused["error"]["code"] == -32601
