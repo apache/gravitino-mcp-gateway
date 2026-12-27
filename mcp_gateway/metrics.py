@@ -36,6 +36,7 @@ HTTP layer (automatic, via prometheus-fastapi-instrumentator):
 MCP proxy (custom):
   - mcp_gateway_tool_calls_total{service,tool,status}
   - mcp_gateway_tool_call_duration_seconds{service,tool}
+  - mcp_gateway_responses_refused_total{service}
 
 Auth / tokens (custom):
   - mcp_gateway_token_refresh_total{service,result}
@@ -89,6 +90,12 @@ MCP_TOOL_CALL_DURATION = Histogram(
         600.0,
         1200.0,
     ),
+)
+
+RESPONSES_REFUSED = Counter(
+    "mcp_gateway_responses_refused_total",
+    "MCP server replies refused for being larger than MAX_RESPONSE_BYTES, by backend.",
+    ["service"],
 )
 
 TOKEN_REFRESH = Counter(
@@ -162,6 +169,15 @@ def record_tool_call(
     except Exception:  # pylint: disable=broad-exception-caught
         # Metrics must not break requests.
         logger.debug("Failed to record MCP tool-call metric", exc_info=True)
+
+
+def record_response_refused(service: Optional[str]) -> None:
+    """Record a reply from an MCP server that was too large to pass on."""
+    try:
+        RESPONSES_REFUSED.labels(service=service or "unknown").inc()
+    except Exception:  # pylint: disable=broad-exception-caught
+        # Metrics must not break requests.
+        logger.debug("Failed to record refused-response metric", exc_info=True)
 
 
 def record_token_refresh(service: Optional[str], success: bool) -> None:

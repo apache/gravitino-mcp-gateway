@@ -118,7 +118,8 @@ name prefix; Gravitino's server exposes only its read tools by default.
 Tool calls are streamed back with heartbeats, so that long ones aren't cut off
 as idle; the request's database connection is released before the upstream
 call. Upstream servers must speak Streamable HTTP, and a response is read in
-full before the result is returned to the client.
+full before the result is returned to the client. One larger than
+`MAX_RESPONSE_BYTES` is refused, and audited as an error.
 
 ### Audit and metrics
 

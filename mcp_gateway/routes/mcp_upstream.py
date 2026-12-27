@@ -30,6 +30,42 @@ from ..config import settings
 logger = logging.getLogger(__name__)
 
 
+class ResponseTooLargeError(Exception):
+    """An MCP server's reply is larger than MAX_RESPONSE_BYTES."""
+
+    def __init__(self):
+        super().__init__(
+            "Backend MCP response is larger than the limit of "
+            f"{settings.MAX_RESPONSE_BYTES} bytes"
+        )
+
+
+async def _post(
+    client: httpx.AsyncClient, mcp_url: str, body: dict, headers: dict
+) -> httpx.Response:
+    """POST to an MCP server and read its reply, up to MAX_RESPONSE_BYTES.
+
+    The bytes are counted as they arrive, after decompression, so a reply over
+    the limit raises ResponseTooLargeError without being read in full.
+    """
+    async with client.stream("POST", mcp_url, json=body, headers=headers) as resp:
+        chunks, size = [], 0
+        async for chunk in resp.aiter_bytes():
+            size += len(chunk)
+            if size > settings.MAX_RESPONSE_BYTES:
+                raise ResponseTooLargeError()
+            chunks.append(chunk)
+    # The content is no longer compressed or chunked as these headers say.
+    kept = [
+        (name, value)
+        for name, value in resp.headers.multi_items()
+        if name not in ("content-encoding", "content-length", "transfer-encoding")
+    ]
+    return httpx.Response(
+        resp.status_code, headers=kept, content=b"".join(chunks), request=resp.request
+    )
+
+
 def read_jsonrpc_message(response: httpx.Response) -> dict:
     """The JSON-RPC message in an MCP server's reply, sent as JSON or as SSE.
 
@@ -141,7 +177,7 @@ async def post_to_upstream(
     An MCP server answers 404 for a session it does not know, for example after a
     restart, and the client must then initialize a new one (Streamable HTTP).
     """
-    resp = await client.post(mcp_url, json=body, headers=headers)
+    resp = await _post(client, mcp_url, body, headers)
     if resp.status_code != 404 or "Mcp-Session-Id" not in headers:
         return resp
 
@@ -153,7 +189,7 @@ async def post_to_upstream(
     )
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-    return await client.post(mcp_url, json=body, headers=headers)
+    return await _post(client, mcp_url, body, headers)
 
 
 async def _mcp_initialize(
@@ -165,9 +201,10 @@ async def _mcp_initialize(
     """Initialize with the server: its session ID, "" for a server that keeps no
     session, or None if initialize failed."""
     try:
-        resp = await client.post(
+        resp = await _post(
+            client,
             mcp_url,
-            json={
+            {
                 "jsonrpc": "2.0",
                 "method": "initialize",
                 "params": {
@@ -177,7 +214,7 @@ async def _mcp_initialize(
                 },
                 "id": 0,
             },
-            headers={
+            {
                 **extra_headers,
                 **auth_headers,
                 "Content-Type": "application/json",
@@ -192,10 +229,11 @@ async def _mcp_initialize(
         session_id = resp.headers.get("mcp-session-id", "")
         if session_id:
             # Send initialized notification
-            notif_resp = await client.post(
+            notif_resp = await _post(
+                client,
                 mcp_url,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                headers={
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {
                     **extra_headers,
                     **auth_headers,
                     "Content-Type": "application/json",
