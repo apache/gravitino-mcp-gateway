@@ -230,6 +230,15 @@ MCP_GATEWAY_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test \
 ```
 
 Tests marked `integration` need running services and are excluded above.
+The advisory MCP Inspector check runs the gateway, an identity provider and a
+stub MCP server on loopback. It needs Node.js 24 and no external services.
+To run it locally:
+
+```bash
+npm exec --yes --ignore-scripts --package=@modelcontextprotocol/inspector@2.20.0 -- \
+  env MCP_GATEWAY_INSPECTOR_TEST=1 uv run pytest -m integration tests/test_end_to_end.py
+```
+
 Check the formatting and run pylint with:
 
 ```bash
