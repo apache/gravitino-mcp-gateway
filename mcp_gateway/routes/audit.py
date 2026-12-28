@@ -341,11 +341,18 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
     )
     succeeded = logs.filter(AuditLog.status == "success")
 
-    total_calls = logs.count()
-    successful_calls = succeeded.count()
+    calls_by_status = {
+        row.status: row.count
+        for row in logs.with_entities(
+            AuditLog.status, func.count(AuditLog.id).label("count")
+        ).group_by(AuditLog.status)
+    }
+    total_calls = sum(calls_by_status.values())
+    successful_calls = calls_by_status.get("success", 0)
     success_rate = (successful_calls / total_calls * 100) if total_calls > 0 else 0
+    # Refused calls never reach a server, so they have no response time.
     avg_duration = (
-        logs.filter(AuditLog.duration_ms.isnot(None))
+        logs.filter(AuditLog.duration_ms.isnot(None), AuditLog.status != "unauthorized")
         .with_entities(func.avg(AuditLog.duration_ms))
         .scalar()
         or 0
@@ -404,6 +411,7 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
         "period": period_label,
         "total_calls": total_calls,
         "successful_calls": successful_calls,
+        "calls_by_status": calls_by_status,
         "success_rate": round(success_rate, 2),
         "average_response_time_ms": round(avg_duration, 2),
         "top_services": [{"service": s.service, "calls": s.count} for s in services],
