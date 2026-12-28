@@ -19,6 +19,7 @@
 
 import gzip
 import json
+import time
 
 import httpx
 import pytest
@@ -34,7 +35,14 @@ LIMIT = 2000
 @pytest.fixture(autouse=True)
 def fixture_limit(monkeypatch):
     monkeypatch.setattr(settings, "MAX_RESPONSE_BYTES", LIMIT)
-    monkeypatch.setattr(mcp_upstream, "_upstream_sessions", {})
+
+
+@pytest.fixture(name="sessions", autouse=True)
+def fixture_sessions(monkeypatch):
+    """The cache of sessions with MCP servers, empty at first."""
+    sessions = {}
+    monkeypatch.setattr(mcp_upstream, "_upstream_sessions", sessions)
+    return sessions
 
 
 async def _call(answer, headers=None):
@@ -102,16 +110,62 @@ async def test_a_compressed_reply_within_the_limit_can_be_read():
 
 
 @pytest.mark.asyncio
-async def test_the_limit_holds_for_the_call_repeated_with_a_new_session():
-    def answer(request):
-        if json.loads(request.content).get("method") == "initialize":
+async def test_a_header_that_is_not_ascii_is_kept():
+    name = "café".encode()
+
+    resp = await _call(
+        lambda _: httpx.Response(200, headers=[(b"X-Name", name)], json={"id": 1})
+    )
+
+    assert (b"X-Name", name) in resp.headers.raw
+    assert resp.json() == {"id": 1}
+
+
+def _restarted_server(not_found, answer):
+    """A server that forgot the session "old": how it answers, and the calls it got.
+
+    It replies ``not_found`` to a call in that session and ``answer`` to others.
+    """
+    calls = []
+
+    def reply(request):
+        method = json.loads(request.content).get("method")
+        if method == "initialize":
             return httpx.Response(200, headers={"Mcp-Session-Id": "new"}, json={})
-        if request.headers.get("mcp-session-id") == "old":
-            return httpx.Response(404)
-        return httpx.Response(200, content=b"x" * (LIMIT + 1))
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        calls.append(request.headers.get("mcp-session-id"))
+        return not_found if calls[-1] == "old" else answer
+
+    return reply, calls
+
+
+@pytest.mark.asyncio
+async def test_the_limit_holds_for_the_call_repeated_with_a_new_session():
+    reply, calls = _restarted_server(
+        httpx.Response(404), httpx.Response(200, content=b"x" * (LIMIT + 1))
+    )
 
     with pytest.raises(ResponseTooLargeError):
-        await _call(answer, {"Mcp-Session-Id": "old"})
+        await _call(reply, {"Mcp-Session-Id": "old"})
+
+    assert calls == ["old", "new"]
+
+
+@pytest.mark.asyncio
+async def test_a_404_over_the_limit_still_starts_a_new_session(sessions):
+    """Or every call would fail until the forgotten session leaves the cache."""
+    sessions[(7, "trino")] = ("old", time.time() + 60)
+    reply, calls = _restarted_server(
+        httpx.Response(404, content=b"x" * (LIMIT + 1)),
+        httpx.Response(200, json={"id": 1}),
+    )
+
+    resp = await _call(reply, {"Mcp-Session-Id": "old"})
+
+    assert resp.json() == {"id": 1}
+    assert calls == ["old", "new"]
+    assert sessions[(7, "trino")][0] == "new"
 
 
 @pytest.mark.asyncio

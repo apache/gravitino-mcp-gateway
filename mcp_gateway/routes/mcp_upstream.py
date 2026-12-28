@@ -41,14 +41,21 @@ class ResponseTooLargeError(Exception):
 
 
 async def _post(
-    client: httpx.AsyncClient, mcp_url: str, body: dict, headers: dict
+    client: httpx.AsyncClient,
+    mcp_url: str,
+    body: dict,
+    headers: dict,
+    read_404: bool = True,
 ) -> httpx.Response:
     """POST to an MCP server and read its reply, up to MAX_RESPONSE_BYTES.
 
     The bytes are counted as they arrive, after decompression, so a reply over
-    the limit raises ResponseTooLargeError without being read in full.
+    the limit raises ResponseTooLargeError without being read in full. Without
+    ``read_404``, a 404 comes back with no content, whatever its size.
     """
     async with client.stream("POST", mcp_url, json=body, headers=headers) as resp:
+        if resp.status_code == 404 and not read_404:
+            return httpx.Response(404, request=resp.request)
         chunks, size = [], 0
         async for chunk in resp.aiter_bytes():
             size += len(chunk)
@@ -56,11 +63,10 @@ async def _post(
                 raise ResponseTooLargeError()
             chunks.append(chunk)
     # The content is no longer compressed or chunked as these headers say.
-    kept = [
-        (name, value)
-        for name, value in resp.headers.multi_items()
-        if name not in ("content-encoding", "content-length", "transfer-encoding")
-    ]
+    # Copied as httpx.Headers, which keeps the bytes of values that aren't ASCII.
+    kept = httpx.Headers(resp.headers)
+    for name in ("content-encoding", "content-length", "transfer-encoding"):
+        kept.pop(name, None)
     return httpx.Response(
         resp.status_code, headers=kept, content=b"".join(chunks), request=resp.request
     )
@@ -177,8 +183,10 @@ async def post_to_upstream(
     An MCP server answers 404 for a session it does not know, for example after a
     restart, and the client must then initialize a new one (Streamable HTTP).
     """
-    resp = await _post(client, mcp_url, body, headers)
-    if resp.status_code != 404 or "Mcp-Session-Id" not in headers:
+    in_session = "Mcp-Session-Id" in headers
+    # Only the status of such a 404 matters, so it is not held to the size limit.
+    resp = await _post(client, mcp_url, body, headers, read_404=not in_session)
+    if resp.status_code != 404 or not in_session:
         return resp
 
     logger.info("%s no longer knows the MCP session; starting a new one", service)
