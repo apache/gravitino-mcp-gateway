@@ -26,6 +26,7 @@ import jwt as pyjwt
 import pytest
 
 from mcp_gateway.config import settings
+from mcp_gateway.models import AuditLog
 from mcp_gateway.routes import mcp_server
 
 UNKNOWN_SESSION = {"detail": "Unknown or expired session. Please re-initialize."}
@@ -87,12 +88,15 @@ def test_only_a_body_declared_and_written_as_json_is_read(
         [_jsonrpc("tools/list")],
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": None},
         {"jsonrpc": "2.0", "id": 1, "method": 7},
+        {"jsonrpc": "2.0", "id": 1, "method": "admin"},
+        {"jsonrpc": "2.0", "id": 1, "method": "ADMIN"},
+        {"jsonrpc": "2.0", "id": 1, "method": " admin "},
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": 7}},
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
     ],
 )
 def test_a_malformed_request_is_refused_before_the_server_is_called(
-    client, person, mcp_entry, monkeypatch, body
+    client, db_session, person, mcp_entry, monkeypatch, body
 ):
     server = MagicMock()
     monkeypatch.setattr(mcp_server, "_get_mcp_http_client", server)
@@ -102,6 +106,7 @@ def test_a_malformed_request_is_refused_before_the_server_is_called(
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == -32600
     server.assert_not_called()
+    assert db_session.query(AuditLog).count() == 0
 
 
 def test_initialize_needs_no_server_and_ignores_a_stale_session(client, person):

@@ -25,14 +25,17 @@ Audit Log and Analytics API Routes
 import csv
 import io
 import json
-from datetime import datetime, timedelta
+import math
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import case, desc, func
+from sqlalchemy import and_, case, desc, func, or_
 from sqlalchemy.orm import Query as SqlQuery
 from sqlalchemy.orm import Session
 
+from ..audit import ADMIN_AUDIT_METHOD
+from ..config import settings
 from ..database import get_db
 from ..models import AuditLog, MCPCatalog, MCPUserPermission, User
 from ..oauth_auth import get_user_from_bearer_token, require_admin
@@ -54,14 +57,14 @@ EXPORT_ROW_LIMIT = 10000
 # The most groups one usage report lists.
 USAGE_GROUP_LIMIT = 1000
 
-# The most calls the percentiles of a usage report are taken from, the latest
-# first. SQLite and MySQL have no percentile function in common, so they are
-# computed here, and the report says how many calls they cover.
+# The most timed calls the percentiles of a usage report are taken from, the
+# latest first. SQLite and MySQL have no percentile function in common, so they
+# are computed here, and the report says how many calls they cover.
 PERCENTILE_SAMPLE_ROWS = 5000
 
 # The column a usage report groups the calls by, as the API names it.
 USAGE_GROUP_COLUMNS = {
-    "user": AuditLog.username,
+    "user": User.username,
     "server": AuditLog.service,
     "tool": AuditLog.tool_name,
 }
@@ -133,7 +136,10 @@ def _percentile(sorted_values: list, fraction: float) -> Optional[int]:
     """The value fraction of the way through sorted_values, nearest rank."""
     if not sorted_values:
         return None
-    index = min(int(round(fraction * (len(sorted_values) - 1))), len(sorted_values) - 1)
+    index = min(
+        max(math.ceil(fraction * len(sorted_values)) - 1, 0),
+        len(sorted_values) - 1,
+    )
     return sorted_values[index]
 
 
@@ -144,6 +150,45 @@ def _durations_by_group(rows: list) -> dict:
         if duration is not None:
             durations.setdefault(key, []).append(duration)
     return {key: sorted(values) for key, values in durations.items()}
+
+
+def _forwarded_logs(query: SqlQuery) -> SqlQuery:
+    """Narrow an AuditLog query to forwarded server requests.
+
+    Excludes gateway refusals and admin configuration changes, while keeping
+    forwarded requests that succeeded, errored, or were cancelled.
+    """
+    return query.filter(
+        AuditLog.status != "unauthorized",
+        AuditLog.method != ADMIN_AUDIT_METHOD,
+    )
+
+
+def _utc_naive(value: datetime) -> datetime:
+    """Convert an aware datetime to naive UTC; leave a naive datetime as-is."""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _validate_usage_date_range(
+    start_date: Optional[datetime], end_date: Optional[datetime]
+) -> None:
+    """Reject inverted or overlong explicit date ranges on usage reports."""
+    if start_date is None:
+        return
+    start_utc = _utc_naive(start_date)
+    end_utc = _utc_naive(end_date) if end_date is not None else datetime.utcnow()
+    if end_date is not None and end_utc < start_utc:
+        raise HTTPException(
+            status_code=400,
+            detail="end_date must not be earlier than start_date",
+        )
+    if end_utc - start_utc > timedelta(days=MAX_DAYS):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Date range must not exceed {MAX_DAYS} days",
+        )
 
 
 def _filtered_logs(
@@ -473,7 +518,7 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
 
 
 @router.get("/analytics/usage")
-async def get_usage_report(  # pylint: disable=too-many-locals
+def get_usage_report(  # pylint: disable=too-many-locals
     group_by: Literal["user", "server", "tool"] = Query(
         description="What the calls are grouped by"
     ),
@@ -489,30 +534,41 @@ async def get_usage_report(  # pylint: disable=too-many-locals
     db: Session = Depends(get_db),
 ):
     """
-    Calls per user, server or tool over a period: counts, errors, error rate and
-    latency.
+    Forwarded server calls per user, server or tool over a period: counts,
+    errors, error rate and latency.
 
-    The period is from start_date to end_date, or the last 7 days unless days,
-    hours or minutes say otherwise. Each person sees their own calls; an admin
-    sees everyone's.
+    Refused (unauthorized) calls and admin changes are excluded, while
+    forwarded calls that returned errors still count. The period is from
+    start_date to end_date (at most MAX_DAYS wide), or the last 7 days unless
+    days, hours or minutes say otherwise. Each person sees their own calls; an
+    admin sees everyone's.
 
-    The percentiles come from the latest 5,000 calls of the period, the
-    databases the gateway supports having no percentile function in common, and
-    percentile_sample says how many calls they cover.
+    The percentiles use nearest-rank over the latest 5,000 timed calls of the
+    period, the databases the gateway supports having no percentile function in
+    common, and percentile_sample says how many calls they cover.
     """
+    _validate_usage_date_range(start_date, end_date)
     pinned_user_id = _pinned_user_id(current_user)
     period_start = start_date or _period_start(
         days, hours, minutes, default_days=DEFAULT_PERIOD_DAYS
     )
-    logs = _filtered_logs(
-        db,
-        pinned_user_id,
-        service=service,
-        tool_name=tool_name,
-        start_date=period_start,
-        end_date=end_date,
+    logs = _forwarded_logs(
+        _filtered_logs(
+            db,
+            pinned_user_id,
+            service=service,
+            tool_name=tool_name,
+            start_date=period_start,
+            end_date=end_date,
+        )
     )
     column = USAGE_GROUP_COLUMNS[group_by]
+    if group_by == "user":
+        # Join users so renamed accounts stay together and reused names do not merge.
+        logs = logs.join(User, User.id == AuditLog.user_id)
+        group_columns = (User.id, User.username)
+    else:
+        group_columns = (column,)
 
     counts = (
         logs.with_entities(
@@ -521,16 +577,19 @@ async def get_usage_report(  # pylint: disable=too-many-locals
             func.sum(case((AuditLog.status == "error", 1), else_=0)).label("errors"),
             func.avg(AuditLog.duration_ms).label("average_duration_ms"),
         )
-        .group_by(column)
-        .order_by(desc("calls"))
+        .group_by(*group_columns)
+        .order_by(desc("calls"), column)
         .limit(limit)
         .all()
     )
     sample = (
-        logs.with_entities(column.label("group_key"), AuditLog.duration_ms)
-        .order_by(desc(AuditLog.created_at))
+        logs.filter(AuditLog.duration_ms.isnot(None))
+        .with_entities(column.label("group_key"), AuditLog.duration_ms)
+        .order_by(desc(AuditLog.created_at), desc(AuditLog.id))
         .limit(PERCENTILE_SAMPLE_ROWS)
         .all()
+        if counts
+        else []
     )
     durations = _durations_by_group(sample)
 
@@ -574,7 +633,7 @@ async def get_usage_report(  # pylint: disable=too-many-locals
 
 
 @router.get("/analytics/unused-grants")
-async def get_unused_grants(
+def get_unused_grants(
     days: int = Query(default=30, ge=1, le=MAX_DAYS),
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
@@ -582,43 +641,79 @@ async def get_unused_grants(
     """
     The grants no one has used in the last N days, to prune access.
 
-    A grant is listed when the account has not called the server, or last
-    called it before the window began. An open server takes no grants, so it
-    is never listed.
+    Only grants on servers requiring approval are listed; open servers are
+    excluded because anyone signed in may use them without a grant. Only
+    forwarded server requests count as usage: refused (unauthorized) calls and
+    admin changes are excluded, while forwarded calls that returned errors
+    still count.
+
+    last_call_at covers only the audit history retained in the database
+    (AUDIT_RETENTION_DAYS); windows longer than a nonzero AUDIT_RETENTION_DAYS
+    are rejected with 400.
     """
+    retention_days = settings.AUDIT_RETENTION_DAYS
+    if retention_days and days > retention_days:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Requested window ({days} days) exceeds AUDIT_RETENTION_DAYS "
+                f"({retention_days}); only {retention_days} days of audit "
+                "history are kept in the database."
+            ),
+        )
     window_start = datetime.utcnow() - timedelta(days=days)
-    last_calls = {
-        (user_id, service): called_at
-        for user_id, service, called_at in db.query(
-            AuditLog.user_id,
-            AuditLog.service,
-            func.max(AuditLog.created_at),
-        ).group_by(AuditLog.user_id, AuditLog.service)
-    }
-    grants = (
-        db.query(MCPUserPermission, User, MCPCatalog)
+    last_calls = (
+        _forwarded_logs(
+            db.query(
+                AuditLog.user_id.label("user_id"),
+                AuditLog.service.label("service"),
+                func.max(AuditLog.created_at).label("last_call_at"),
+            ).join(
+                MCPCatalog,
+                and_(
+                    MCPCatalog.service_id == AuditLog.service,
+                    MCPCatalog.requires_approval.is_(True),
+                ),
+            )
+        )
+        .group_by(AuditLog.user_id, AuditLog.service)
+        .subquery()
+    )
+    rows = (
+        db.query(
+            User.username,
+            MCPCatalog.service_id,
+            MCPUserPermission.granted_at,
+            last_calls.c.last_call_at,
+        )
+        .select_from(MCPUserPermission)
         .join(User, User.id == MCPUserPermission.user_id)
         .join(MCPCatalog, MCPCatalog.id == MCPUserPermission.mcp_id)
+        .outerjoin(
+            last_calls,
+            and_(
+                last_calls.c.user_id == MCPUserPermission.user_id,
+                last_calls.c.service == MCPCatalog.service_id,
+            ),
+        )
+        .filter(
+            MCPCatalog.requires_approval.is_(True),
+            or_(
+                last_calls.c.last_call_at.is_(None),
+                last_calls.c.last_call_at < window_start,
+            ),
+        )
+        .order_by(MCPCatalog.service_id, User.username)
         .all()
     )
 
-    unused = []
-    for permission, user, mcp in grants:
-        last_call = last_calls.get((user.id, mcp.service_id))
-        if last_call is not None and last_call >= window_start:
-            continue
-        unused.append(
-            {
-                "username": user.username,
-                "service_id": mcp.service_id,
-                "granted_at": (
-                    permission.granted_at.isoformat()
-                    if permission.granted_at is not None
-                    else None
-                ),
-                "last_call_at": last_call.isoformat() if last_call else None,
-            }
-        )
-
-    unused.sort(key=lambda grant: (grant["service_id"], grant["username"]))
+    unused = [
+        {
+            "username": username,
+            "service_id": service_id,
+            "granted_at": (granted_at.isoformat() if granted_at is not None else None),
+            "last_call_at": last_call.isoformat() if last_call else None,
+        }
+        for username, service_id, granted_at, last_call in rows
+    ]
     return {"days": days, "since": window_start.isoformat(), "grants": unused}

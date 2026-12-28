@@ -52,6 +52,8 @@ _SECRET_KEY = re.compile(
     r"pass(word|wd)?|secret|token|authorization|api[_-]?key|credential", re.I
 )
 CANCELLED = "The client disconnected before the call finished"
+# Reserved method stored for administrative changes, never valid from MCP callers.
+ADMIN_AUDIT_METHOD = "admin"
 
 
 def tool_call_failure(response_data: dict) -> Optional[str]:
@@ -351,7 +353,7 @@ def record_admin_change(  # pylint: disable=too-many-arguments
         username=admin.username,
         service=_fit("service", service),
         tool_name=_fit("tool_name", action),
-        method="admin",
+        method=ADMIN_AUDIT_METHOD,
         request_params=_bounded(_redacted(changes)),
         status="success",
         duration_ms=0,

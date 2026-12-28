@@ -24,7 +24,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from mcp_gateway.models import AuditLog, MCPUserPermission, User
+from mcp_gateway.config import settings
+from mcp_gateway.models import AuditLog, MCPCatalog, MCPUserPermission, User
 
 LOGS = "/api/v1/audit/logs"
 CSV_EXPORT = "/api/v1/audit/logs/export/csv"
@@ -565,17 +566,34 @@ def test_the_usage_report_takes_the_percentiles_from_a_sample(
     assert body["percentile_sample"] == {"rows": 5, "limit": 5000}
 
 
+def test_the_usage_report_uses_nearest_rank_percentiles(
+    client, db_session, regular_user, as_user
+):
+    for duration_ms in range(1, 13):
+        _log(db_session, regular_user, duration_ms=duration_ms)
+    as_user(regular_user)
+
+    body = _usage_report(client, {"group_by": "server"})
+    row = body["rows"][0]
+
+    # Rounded (n - 1) indexing gives p50=7, p95=11; nearest rank gives 6 and 12.
+    assert (row["p50_duration_ms"], row["p95_duration_ms"]) == (6, 12)
+    assert body["percentile_sample"] == {"rows": 12, "limit": 5000}
+
+
 def test_a_group_without_durations_reports_no_percentile(
     client, db_session, regular_user, as_user
 ):
     _log(db_session, regular_user, duration_ms=None, status="error")
     as_user(regular_user)
 
-    row = _usage_rows(client, {"group_by": "server"})[0]
+    body = _usage_report(client, {"group_by": "server"})
+    row = body["rows"][0]
 
     assert row["calls"] == 1
     assert row["p50_duration_ms"] is None
     assert row["p95_duration_ms"] is None
+    assert body["percentile_sample"] == {"rows": 0, "limit": 5000}
 
 
 @pytest.mark.parametrize(
@@ -629,13 +647,165 @@ def test_the_usage_report_refuses_an_unknown_grouping(client, regular_user, as_u
     assert client.get(USAGE, params={"group_by": "day"}).status_code == 422
 
 
+def test_the_usage_report_excludes_refusals_and_admin_changes(
+    client, db_session, regular_user, as_user
+):
+    _log(
+        db_session,
+        regular_user,
+        service="trino",
+        tool_name="execute_query",
+        status="error",
+        duration_ms=100,
+    )
+    for _ in range(2):
+        _log(
+            db_session,
+            regular_user,
+            service="trino",
+            tool_name="bogus_tool",
+            status="unauthorized",
+            duration_ms=0,
+        )
+    _log(
+        db_session,
+        regular_user,
+        service="trino",
+        tool_name="update_server",
+        method="admin",
+        duration_ms=0,
+    )
+    as_user(regular_user)
+
+    server_body = _usage_report(client, {"group_by": "server"})
+    row = server_body["rows"][0]
+    assert (
+        row["calls"],
+        row["errors"],
+        row["error_rate"],
+        row["average_duration_ms"],
+        row["p50_duration_ms"],
+        row["p95_duration_ms"],
+    ) == (1, 1, 100.0, 100.0, 100, 100)
+    assert server_body["percentile_sample"] == {"rows": 1, "limit": 5000}
+
+    tool_rows = _usage_rows(client, {"group_by": "tool"})
+    assert [item["key"] for item in tool_rows] == ["execute_query"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"start_date": "0001-01-01T00:00:00"},
+        {"start_date": "2020-01-01T00:00:00Z"},
+        {"start_date": "2026-01-01T00:00:00", "end_date": "2026-06-01T00:00:00"},
+        {"start_date": "2026-12-10T00:00:00", "end_date": "2026-12-01T00:00:00"},
+    ],
+)
+def test_the_usage_report_rejects_invalid_or_overlong_date_ranges(
+    client, regular_user, as_user, params
+):
+    as_user(regular_user)
+
+    resp = client.get(USAGE, params={"group_by": "server", **params})
+
+    assert resp.status_code == 400
+
+
+def test_the_usage_report_accepts_historical_bounded_date_range(
+    client, db_session, regular_user, as_user
+):
+    _log(
+        db_session,
+        regular_user,
+        service="archive",
+        created_at=datetime(2025, 6, 5, 12, 0, 0),
+    )
+    as_user(regular_user)
+
+    rows = _usage_rows(
+        client,
+        {
+            "group_by": "server",
+            "start_date": "2025-06-01T00:00:00",
+            "end_date": "2025-06-10T00:00:00",
+        },
+    )
+
+    assert [(row["key"], row["calls"]) for row in rows] == [("archive", 1)]
+
+
+def test_usage_by_user_separates_retired_and_recreated_service_accounts(
+    client, db_session, admin_user, as_user
+):
+    retired = _user(db_session, "svc-etl")
+    _log(db_session, retired, duration_ms=10)
+    retired_name = f"deleted-{retired.id}-svc-etl"
+    retired.username = retired_name
+    retired.email = f"deleted-{retired.id}-{retired.email}"
+    retired.is_active = False
+    db_session.commit()
+
+    recreated = _user(db_session, "svc-etl")
+    _log(db_session, recreated, duration_ms=20)
+    as_user(admin_user)
+
+    rows = _usage_rows(client, {"group_by": "user"})
+
+    assert sorted((row["key"], row["calls"]) for row in rows) == sorted(
+        [(retired_name, 1), ("svc-etl", 1)]
+    )
+
+
+def test_usage_by_user_follows_renamed_username(
+    client, db_session, admin_user, as_user
+):
+    alice = _user(db_session, "alice")
+    _log(db_session, alice, duration_ms=10)
+    alice.username = "alice-new"
+    db_session.commit()
+    _log(db_session, alice, duration_ms=30)
+    as_user(admin_user)
+
+    rows = _usage_rows(client, {"group_by": "user"})
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert (
+        row["key"],
+        row["calls"],
+        row["average_duration_ms"],
+        row["p50_duration_ms"],
+        row["p95_duration_ms"],
+    ) == ("alice-new", 2, 20.0, 10, 30)
+
+
 # --------------------------------------------------------------------------
 # The unused grants
 # --------------------------------------------------------------------------
 
 
+def _server(db_session, service_id="trino", *, requires_approval=True):
+    mcp = MCPCatalog(
+        service_id=service_id,
+        name=service_id.title(),
+        mcp_url=f"http://{service_id}-mcp:8080/mcp",
+        auto_sso_enabled=False,
+        is_active=True,
+        requires_approval=requires_approval,
+    )
+    db_session.add(mcp)
+    db_session.commit()
+    db_session.refresh(mcp)
+    return mcp
+
+
 def _grant(db_session, giver, user, mcp):
-    permission = MCPUserPermission(user_id=user.id, mcp_id=mcp.id, granted_by=giver.id)
+    permission = MCPUserPermission(
+        user_id=user.id,
+        mcp_id=mcp.id,
+        granted_by=giver.id if giver is not None else None,
+    )
     db_session.add(permission)
     db_session.commit()
     return permission
@@ -648,10 +818,11 @@ def test_only_an_admin_reads_the_unused_grants(client, regular_user, as_user):
 
 
 def test_the_unused_grants_lists_a_grant_that_was_never_used(
-    client, db_session, admin_user, as_user, mcp_entry
+    client, db_session, admin_user, as_user
 ):
+    server = _server(db_session)
     idle = _user(db_session, "idle")
-    _grant(db_session, admin_user, idle, mcp_entry)
+    _grant(db_session, admin_user, idle, server)
     as_user(admin_user)
 
     body = client.get(UNUSED_GRANTS, params={"days": 30}).json()
@@ -664,10 +835,11 @@ def test_the_unused_grants_lists_a_grant_that_was_never_used(
 
 
 def test_a_grant_used_within_the_window_is_not_unused(
-    client, db_session, admin_user, as_user, mcp_entry
+    client, db_session, admin_user, as_user
 ):
+    server = _server(db_session)
     active = _user(db_session, "active")
-    _grant(db_session, admin_user, active, mcp_entry)
+    _grant(db_session, admin_user, active, server)
     _log(db_session, active)
     as_user(admin_user)
 
@@ -675,10 +847,11 @@ def test_a_grant_used_within_the_window_is_not_unused(
 
 
 def test_a_grant_last_used_before_the_window_is_unused(
-    client, db_session, admin_user, as_user, mcp_entry
+    client, db_session, admin_user, as_user
 ):
+    server = _server(db_session)
     quiet = _user(db_session, "quiet")
-    _grant(db_session, admin_user, quiet, mcp_entry)
+    _grant(db_session, admin_user, quiet, server)
     old = datetime.utcnow() - timedelta(days=40)
     _log(db_session, quiet, created_at=old)
     as_user(admin_user)
@@ -688,3 +861,94 @@ def test_a_grant_last_used_before_the_window_is_unused(
     assert [(grant["username"], grant["last_call_at"]) for grant in grants] == [
         ("quiet", old.isoformat())
     ]
+
+
+def test_an_open_server_automatic_grant_is_excluded(
+    client, db_session, admin_user, as_user, mcp_entry
+):
+    visitor = _user(db_session, "visitor")
+    _grant(db_session, None, visitor, mcp_entry)
+    _log(
+        db_session,
+        visitor,
+        service=mcp_entry.service_id,
+        created_at=datetime.utcnow() - timedelta(days=40),
+    )
+    as_user(admin_user)
+
+    assert client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"] == []
+
+
+def test_a_refusal_before_approval_does_not_mark_a_grant_used(
+    client, db_session, admin_user, as_user
+):
+    server = _server(db_session)
+    requester = _user(db_session, "requester")
+    _log(db_session, requester, service=server.service_id, status="unauthorized")
+    _grant(db_session, admin_user, requester, server)
+    as_user(admin_user)
+
+    grants = client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"]
+
+    assert [(grant["username"], grant["last_call_at"]) for grant in grants] == [
+        ("requester", None)
+    ]
+
+
+def test_an_admin_server_update_does_not_mark_a_grant_used(
+    client, db_session, admin_user, as_user
+):
+    server = _server(db_session)
+    _grant(db_session, admin_user, admin_user, server)
+    _log(
+        db_session,
+        admin_user,
+        service=server.service_id,
+        tool_name="update_server",
+        method="admin",
+    )
+    as_user(admin_user)
+
+    grants = client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"]
+
+    assert [(grant["username"], grant["last_call_at"]) for grant in grants] == [
+        (admin_user.username, None)
+    ]
+
+
+def test_a_forwarded_error_within_the_window_marks_a_grant_used(
+    client, db_session, admin_user, as_user
+):
+    server = _server(db_session)
+    caller = _user(db_session, "caller")
+    _grant(db_session, admin_user, caller, server)
+    _log(db_session, caller, service=server.service_id, status="error")
+    as_user(admin_user)
+
+    assert client.get(UNUSED_GRANTS, params={"days": 30}).json()["grants"] == []
+
+
+def test_unused_grants_rejects_window_exceeding_retention(
+    client, admin_user, as_user, monkeypatch
+):
+    monkeypatch.setattr(settings, "AUDIT_RETENTION_DAYS", 7)
+    as_user(admin_user)
+
+    default_resp = client.get(UNUSED_GRANTS)
+    assert default_resp.status_code == 400
+    assert "AUDIT_RETENTION_DAYS" in default_resp.json()["detail"]
+
+    over_resp = client.get(UNUSED_GRANTS, params={"days": 30})
+    assert over_resp.status_code == 400
+    assert "AUDIT_RETENTION_DAYS" in over_resp.json()["detail"]
+
+    assert client.get(UNUSED_GRANTS, params={"days": 7}).status_code == 200
+
+
+def test_unused_grants_allows_any_window_with_unlimited_retention(
+    client, admin_user, as_user, monkeypatch
+):
+    monkeypatch.setattr(settings, "AUDIT_RETENTION_DAYS", 0)
+    as_user(admin_user)
+
+    assert client.get(UNUSED_GRANTS, params={"days": 30}).status_code == 200
