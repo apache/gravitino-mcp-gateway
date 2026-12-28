@@ -21,12 +21,13 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import true
 from sqlalchemy.orm import Query as OrmQuery
 from sqlalchemy.orm import Session, joinedload
 
+from ..audit import record_admin_change
 from ..database import get_db
 from ..models import MCPAccessRequest, MCPCatalog, MCPUserPermission, User
 from ..oauth_auth import get_user_from_bearer_token, require_admin
@@ -184,10 +185,11 @@ def _grant_access(
     access_request: MCPAccessRequest,
     admin: User,
     expires_in_days: Optional[int],
-) -> None:
+) -> Optional[datetime]:
     """Give the requester access, renewing their expired permission if they have one.
 
     A user has at most one permission per server, so a renewal updates it.
+    Returns when the access ends, or None if it never does.
     """
     expires_at = None
     if expires_in_days:
@@ -209,10 +211,11 @@ def _grant_access(
                 expires_at=expires_at,
             )
         )
-        return
+        return expires_at
     permission.granted_by = admin.id
     permission.granted_at = datetime.utcnow()
     permission.expires_at = expires_at
+    return expires_at
 
 
 def _refused(detail: str, code: int = status.HTTP_400_BAD_REQUEST) -> HTTPException:
@@ -365,6 +368,7 @@ def list_all_requests(
 async def review_access_request(
     request_id: int,
     review: ReviewAccessRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
@@ -378,11 +382,23 @@ async def review_access_request(
         raise _refused(
             "Another admin reviewed this request first", status.HTTP_409_CONFLICT
         )
+    reviewed = _request_response(access_request)
+    changes = {"user_id": reviewed.user_id, "username": reviewed.username}
     if review.status == "approved":
-        _grant_access(db, access_request, admin, review.expires_in_days)
+        expires_at = _grant_access(db, access_request, admin, review.expires_in_days)
+        changes["expires_at"] = expires_at.isoformat() if expires_at else None
+    if review.admin_notes:
+        changes["admin_notes"] = review.admin_notes
+    record_admin_change(
+        db,
+        admin,
+        http_request,
+        service=reviewed.mcp_service_id,
+        action="approve_access" if review.status == "approved" else "deny_access",
+        changes=changes,
+    )
     db.commit()
 
-    reviewed = _request_response(access_request)
     requester = access_request.user
     _fire_and_forget(
         notify_request_reviewed(
@@ -444,16 +460,24 @@ def list_all_permissions(
 @router.delete("/admin/permissions/{permission_id}")
 def revoke_permission(
     permission_id: int,
+    http_request: Request,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
     """Take away a person's access to a server."""
-    deleted = (
-        db.query(MCPUserPermission)
-        .filter(MCPUserPermission.id == permission_id)
-        .delete()
-    )
-    if not deleted:
+    query = db.query(MCPUserPermission).filter(MCPUserPermission.id == permission_id)
+    permission = query.first()
+    revoked = _permission_item(permission) if permission else None
+    # Another admin may take it away in between; only one of them did.
+    if not revoked or not query.delete():
         raise _refused("Permission not found", status.HTTP_404_NOT_FOUND)
+    record_admin_change(
+        db,
+        admin,
+        http_request,
+        service=revoked["mcp_service_id"],
+        action="revoke_access",
+        changes={"user_id": revoked["user_id"], "username": revoked["username"]},
+    )
     db.commit()
     return {"message": "Permission revoked successfully"}
