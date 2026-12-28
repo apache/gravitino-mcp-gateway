@@ -815,3 +815,239 @@ def test_the_database_connection_is_released_while_the_server_works(
 
     assert resp.status_code == 200
     assert in_transaction and not any(in_transaction)
+
+
+# ---------------------------------------------------------------------------
+# Reading a server's tools for a UI (GET /api/v1/catalog/mcps/{service}/tools)
+# ---------------------------------------------------------------------------
+
+TOOLS_PATH = "/api/v1/catalog/mcps/trino/tools"
+
+
+def test_reading_the_tools_for_a_ui_is_not_a_use_of_the_server(
+    client, person, mcp_entry, db_session, upstream, list_tools_only, monkeypatch
+):
+    upstream(_result({"tools": [{"name": "list_catalogs"}, {"name": "drop_table"}]}))
+    counted = MagicMock()
+    monkeypatch.setattr("mcp_gateway.audit.record_tool_call", counted)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == 200
+    # The server's tool filter applies, as for an agent.
+    assert resp.json() == {"tools": [{"name": "list_catalogs"}]}
+    # Nothing in the audit log, and looking at an open server grants nothing.
+    assert db_session.query(AuditLog).count() == 0
+    assert db_session.query(MCPUserPermission).count() == 0
+    counted.assert_not_called()
+
+
+def test_the_tools_for_a_ui_are_read_from_every_page(
+    client, person, mcp_entry, upstream
+):
+    async def _pages(*_args, **kwargs):
+        body = kwargs["json"]
+        if body.get("method") != "tools/list":
+            return _result({})
+        if body["params"].get("cursor"):
+            return _result({"tools": [{"name": "b"}]})
+        return _result({"tools": [{"name": "a"}], "nextCursor": "2"})
+
+    upstream(_pages)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.json() == {"tools": [{"name": "a"}, {"name": "b"}]}
+
+
+def test_a_person_without_access_cannot_read_the_tools_and_nothing_is_audited(
+    client, person, mcp_entry, db_session, upstream
+):
+    mcp_entry.requires_approval = True
+    db_session.commit()
+    backend = upstream()
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == 403
+    assert "Access denied" in resp.json()["detail"]
+    backend.post.assert_not_awaited()
+    assert db_session.query(AuditLog).count() == 0
+
+
+def test_the_tools_of_a_server_the_caller_may_not_see_are_not_found(
+    client, person, mcp_entry, db_session, upstream
+):
+    mcp_entry.admin_only = True
+    db_session.commit()
+    backend = upstream()
+
+    assert client.get(TOOLS_PATH).status_code == 404
+    assert client.get("/api/v1/catalog/mcps/no-such-service/tools").status_code == 404
+    backend.post.assert_not_awaited()
+
+
+def test_reading_the_tools_says_when_the_person_must_connect_first(
+    client, as_user, regular_user, mcp_entry, upstream
+):
+    backend = upstream()
+    as_user(regular_user)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == 409
+    assert resp.json()["detail"].startswith("Not connected to trino")
+    backend.post.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "reply, status, detail",
+    [
+        (_error("server broke"), 502, "server broke"),
+        (_reply({}, status=503), 502, "Backend MCP error: 503"),
+        (httpx.TimeoutException("slow"), 504, TIMED_OUT),
+        (httpx.ConnectError("no route"), 502, UNREACHABLE),
+    ],
+    ids=["json-rpc error", "http error", "timeout", "unreachable"],
+)
+def test_a_failed_tools_read_says_why_and_is_not_audited(
+    client, person, mcp_entry, db_session, upstream, reply, status, detail
+):
+    upstream(reply)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert (resp.status_code, resp.json()["detail"]) == (status, detail)
+    assert db_session.query(AuditLog).count() == 0
+
+
+def test_an_admin_can_read_the_tools_of_an_admin_only_server(
+    client, as_user, admin_user, _connected, mcp_entry, db_session, upstream
+):
+    mcp_entry.admin_only = True
+    db_session.commit()
+    upstream(_result({"tools": [{"name": "a"}]}))
+    as_user(admin_user)
+
+    assert client.get(TOOLS_PATH).json() == {"tools": [{"name": "a"}]}
+
+
+@pytest.mark.parametrize("allowed, status", [(["trino"], 200), (["other"], 403)])
+def test_a_service_account_reads_the_tools_only_of_a_server_it_was_granted(
+    client, as_user, service_account, mcp_entry, db_session, upstream, allowed, status
+):
+    _register(db_session, service_account, allowed)
+    upstream()
+    as_user(service_account)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == status
+    assert db_session.query(AuditLog).count() == 0
+
+
+@pytest.mark.parametrize(
+    "expires_in_days, status",
+    [(1, 200), (-1, 403)],
+    ids=["valid grant", "expired grant"],
+)
+def test_reading_the_tools_of_a_closed_server_needs_a_valid_grant(
+    client, person, mcp_entry, db_session, upstream, expires_in_days, status
+):
+    mcp_entry.requires_approval = True
+    db_session.add(
+        MCPUserPermission(
+            user_id=person.id,
+            mcp_id=mcp_entry.id,
+            expires_at=datetime.utcnow() + timedelta(days=expires_in_days),
+        )
+    )
+    db_session.commit()
+    upstream()
+
+    assert client.get(TOOLS_PATH).status_code == status
+
+
+def test_a_server_whose_basic_credentials_are_missing_answers_502(
+    client, person, mcp_entry, db_session, upstream
+):
+    mcp_entry.auth_type = "basic"
+    db_session.commit()
+    backend = upstream()
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == 502
+    assert "Basic auth credentials not configured" in resp.json()["detail"]
+    backend.post.assert_not_awaited()
+
+
+def test_an_invalid_reply_to_a_tools_read_answers_502(
+    client, person, mcp_entry, upstream
+):
+    upstream(_reply("data: still working\n\n", content_type=SSE))
+
+    resp = client.get(TOOLS_PATH)
+
+    assert (resp.status_code, resp.json()["detail"]) == (502, INVALID)
+
+
+@pytest.mark.parametrize(
+    "next_cursor, detail",
+    [
+        (lambda page: "same", "trino repeated a tools/list cursor"),
+        (lambda page: f"page-{page}", "trino listed more than 50 pages of tools"),
+    ],
+    ids=["repeated cursor", "too many pages"],
+)
+def test_a_server_that_never_stops_paging_answers_502(
+    client, person, mcp_entry, upstream, next_cursor, detail
+):
+    pages = iter(range(1000))
+
+    async def _pages(*_args, **kwargs):
+        if kwargs["json"].get("method") != "tools/list":
+            return _result({})
+        return _result(
+            {"tools": [{"name": "a"}], "nextCursor": next_cursor(next(pages))}
+        )
+
+    upstream(_pages)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert (resp.status_code, resp.json()["detail"]) == (502, detail)
+
+
+def test_tools_on_a_later_page_are_read_when_the_filter_empties_the_first(
+    client, person, mcp_entry, upstream, list_tools_only
+):
+    async def _pages(*_args, **kwargs):
+        body = kwargs["json"]
+        if body.get("method") != "tools/list":
+            return _result({})
+        if body["params"].get("cursor"):
+            return _result({"tools": [{"name": "list_catalogs"}]})
+        return _result({"tools": [{"name": "drop_table"}], "nextCursor": "2"})
+
+    upstream(_pages)
+
+    assert client.get(TOOLS_PATH).json() == {"tools": [{"name": "list_catalogs"}]}
+
+
+def test_a_service_account_without_downstream_credentials_reads_no_tools(
+    client, as_user, service_account, mcp_entry, db_session, upstream, monkeypatch
+):
+    mcp_entry.service_auth_type = "credential_forward"
+    _register(db_session, service_account, ["trino"])
+    monkeypatch.setattr(
+        mcp_server, "build_credential_forward_headers", AsyncMock(return_value=None)
+    )
+    backend = upstream()
+    as_user(service_account)
+
+    resp = client.get(TOOLS_PATH)
+
+    assert resp.status_code == 502
+    assert "No downstream credentials" in resp.json()["detail"]
+    backend.post.assert_not_awaited()

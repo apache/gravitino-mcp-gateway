@@ -385,11 +385,20 @@ async def mcp_session_terminate(
 class _Refusal(Exception):
     """A call the gateway refuses, answering with a JSON-RPC error itself."""
 
-    def __init__(self, code: int, message: str, status_code: int = 200):
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        status_code: int = 200,
+        *,
+        needs_connection: bool = False,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        # The caller must connect to the server before using it.
+        self.needs_connection = needs_connection
 
 
 def _check_access(db: Session, user: User, mcp: MCPCatalog) -> None:
@@ -427,6 +436,17 @@ def _check_access(db: Session, user: User, mcp: MCPCatalog) -> None:
             f"Your permission to access {service} has expired. "
             "Please request renewed access.",
         )
+
+
+def _check_view_access(db: Session, user: User, mcp: MCPCatalog) -> None:
+    """Raise _Refusal unless ``user`` may see the tools of ``mcp``.
+
+    The same rule as _check_access, except that looking at an open server's
+    tools is not using it, so it records no grant.
+    """
+    if not user.is_service_account and mcp.is_open_access:
+        return
+    _check_access(db, user, mcp)
 
 
 def _permission(
@@ -514,6 +534,7 @@ async def _upstream_auth_headers(
             -32000,
             f"Not connected to {service}. Please connect first using: "
             f"gravitino-mcp connect {service}",
+            needs_connection=True,
         )
     return {"Authorization": f"Bearer {token}"}
 
@@ -619,6 +640,173 @@ async def mcp_proxy(  # pylint: disable=too-many-return-statements
     return await _forward(db, request, current_user, mcp, body, auth_headers)
 
 
+async def _call_upstream(
+    request: Request, user: User, mcp: MCPCatalog, body: dict, auth_headers: dict
+) -> dict:
+    """Send one JSON-RPC request to the server and return its reply.
+
+    Raises httpx errors when the server can't be reached or answers with an
+    HTTP error, and ValueError when its reply isn't a JSON-RPC message.
+    """
+    service = mcp.service_id
+    backend_response = await post_to_upstream(
+        _get_mcp_http_client(),
+        mcp.mcp_url,
+        body,
+        {
+            **get_workload_forward_headers(request),
+            **get_passthrough_forward_headers(request),
+            **auth_headers,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        user.id,
+        service,
+    )
+    backend_response.raise_for_status()
+
+    # The reply may be JSON or an SSE stream. An empty reply gets the
+    # request's id, so clients can match it.
+    response_data = {
+        "jsonrpc": "2.0",
+        "id": body.get("id"),
+        **read_jsonrpc_message(backend_response),
+    }
+
+    # Hide the tools that the server's filter removes.
+    result = response_data.get("result")
+    if body.get("method") == "tools/list" and isinstance(result, dict):
+        tools = result.get("tools")
+        if isinstance(tools, list):
+            result["tools"] = filter_tools(service, tools)
+    return response_data
+
+
+# Pages of a tools list read at most, so a server that never stops paging
+# can't keep a request open.
+MAX_TOOL_PAGES = 50
+
+
+class _ToolsReadFailed(Exception):
+    """The server answered a tools/list with a JSON-RPC error, or never stopped paging."""
+
+
+async def _read_all_tools(
+    request: Request, user: User, mcp: MCPCatalog, auth_headers: dict
+) -> list:
+    """Every page of the tools the server offers ``user``, after its tool filter."""
+    tools: list = []
+    cursor = None
+    seen = set()
+    for page in range(1, MAX_TOOL_PAGES + 1):
+        body = {
+            "jsonrpc": "2.0",
+            "id": page,
+            "method": "tools/list",
+            "params": {"cursor": cursor} if cursor else {},
+        }
+        reply = await _call_upstream(request, user, mcp, body, auth_headers)
+        if "error" in reply:
+            raise _ToolsReadFailed(tool_call_failure(reply))
+        result = reply.get("result")
+        page_tools = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(page_tools, list):
+            break
+        # A page can be empty, or empty after the tool filter, and still have more.
+        tools.extend(page_tools)
+        cursor = result.get("nextCursor")
+        if not cursor:
+            return tools
+        if cursor in seen:
+            raise _ToolsReadFailed(f"{mcp.service_id} repeated a tools/list cursor")
+        seen.add(cursor)
+    else:
+        raise _ToolsReadFailed(
+            f"{mcp.service_id} listed more than {MAX_TOOL_PAGES} pages of tools"
+        )
+    return tools
+
+
+def _view_refusal_status(refusal: _Refusal) -> int:
+    """The HTTP status for a refused tools read.
+
+    403 when the caller has no access, 409 when they must connect to the server
+    first, and 502 when the gateway can't sign in to it as configured.
+    """
+    if refusal.code == -32002:
+        return 403
+    if refusal.needs_connection:
+        return 409
+    return 502
+
+
+def _tools_read_error(service: str, error: Exception) -> JSONResponse:
+    """The answer for a tools read that failed on the way to or at the server."""
+    if isinstance(error, _ToolsReadFailed):
+        return JSONResponse({"detail": str(error)}, status_code=502)
+    if isinstance(error, httpx.TimeoutException):
+        return JSONResponse({"detail": _timed_out()}, status_code=504)
+    if isinstance(error, httpx.HTTPStatusError):
+        return JSONResponse(
+            {"detail": f"Backend MCP error: {error.response.status_code}"},
+            status_code=502,
+        )
+    if isinstance(error, ValueError):
+        logger.warning("Invalid response from %s: %s", service, error)
+        detail = "Backend MCP returned an invalid response"
+    else:
+        logger.warning("Could not reach %s: %s", service, error)
+        detail = "Backend MCP connection error: the server could not be reached"
+    return JSONResponse({"detail": detail}, status_code=502)
+
+
+async def list_tools_for_viewing(
+    db: Session, request: Request, user: User, service: str
+) -> JSONResponse:
+    """The tools ``service`` offers ``user``, for showing them in a UI.
+
+    Reading them this way is not using the server, so nothing goes to the audit
+    log or the usage figures, and looking at an open server records no grant.
+    The same access rules, sign-in and tool filter apply as for an agent.
+    """
+    mcp = MCPCatalog.find_active(db, service)
+    if not mcp or mcp.is_hidden_from(user):
+        return JSONResponse(
+            {"detail": f"Service '{service}' not found or inactive"}, status_code=404
+        )
+    try:
+        _check_view_access(db, user, mcp)
+        auth_headers = await _upstream_auth_headers(db, request, user, mcp)
+    except _Refusal as refusal:
+        return JSONResponse(
+            {"detail": refusal.message}, status_code=_view_refusal_status(refusal)
+        )
+    _release(db, mcp, user)
+
+    upstream_sid = await ensure_upstream_session(
+        _get_mcp_http_client(),
+        mcp.mcp_url,
+        auth_headers,
+        {
+            **get_workload_forward_headers(request),
+            **get_passthrough_forward_headers(request),
+        },
+        user.id,
+        service,
+    )
+    if upstream_sid:
+        auth_headers["Mcp-Session-Id"] = upstream_sid
+
+    try:
+        tools = await _read_all_tools(request, user, mcp, auth_headers)
+    except (_ToolsReadFailed, httpx.HTTPError, ValueError) as error:
+        return _tools_read_error(service, error)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Tools read error for %s", service)
+        return JSONResponse({"detail": "Internal error"}, status_code=500)
+    return JSONResponse({"tools": tools})
+
+
 def _initialize_reply(request_id, user: User, service: str) -> JSONResponse:
     """The gateway's own answer to initialize, with a new session for ``user``."""
     return JSONResponse(
@@ -666,37 +854,9 @@ async def _forward(  # pylint: disable=too-many-arguments,too-many-return-statem
             request_params=body.get("params", {}),
             request=request,
         ) as tracker:
-            backend_response = await post_to_upstream(
-                _get_mcp_http_client(),
-                mcp.mcp_url,
-                body,
-                {
-                    **get_workload_forward_headers(request),
-                    **get_passthrough_forward_headers(request),
-                    **auth_headers,
-                    "Content-Type": "application/json",
-                    "Accept": "application/json, text/event-stream",
-                },
-                current_user.id,
-                service,
+            response_data = await _call_upstream(
+                request, current_user, mcp, body, auth_headers
             )
-            backend_response.raise_for_status()
-
-            # The reply may be JSON or an SSE stream. An empty reply gets the
-            # request's id, so clients can match it.
-            response_data = {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                **read_jsonrpc_message(backend_response),
-            }
-
-            # Hide the tools that the server's filter removes.
-            result = response_data.get("result")
-            if method == "tools/list" and isinstance(result, dict):
-                tools = result.get("tools")
-                if isinstance(tools, list):
-                    result["tools"] = filter_tools(service, tools)
-
             tracker.set_response(response_data)
             if "error" in response_data:
                 tracker.set_error(tool_call_failure(response_data))

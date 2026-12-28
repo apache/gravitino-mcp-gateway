@@ -24,7 +24,7 @@ nothing about how the gateway reaches or signs in to a server.
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import false, true
 from sqlalchemy.orm import Session
@@ -33,6 +33,7 @@ from ..database import get_db
 from ..models import MCPCatalog, OAuthToken, ServiceAccountCredentials, User
 from ..oauth.token_manager import token_expired
 from ..oauth_auth import get_user_from_bearer_token
+from .mcp_server import list_tools_for_viewing
 
 router = APIRouter(prefix="/api/v1/catalog", tags=["mcp-catalog"])
 
@@ -104,3 +105,24 @@ async def list_available_mcps(
         )
         for mcp in query.order_by(MCPCatalog.name)
     ]
+
+
+class MCPToolsResponse(BaseModel):
+    """The tools a server offers the caller, as the server describes them."""
+
+    tools: List[dict]
+
+
+@router.get("/mcps/{service}/tools", response_model=MCPToolsResponse)
+async def list_mcp_tools(
+    service: str,
+    request: Request,
+    current_user: User = Depends(get_user_from_bearer_token),
+    db: Session = Depends(get_db),
+):
+    """The tools a server offers the caller, for a UI to show.
+
+    Unlike tools/list on /mcp/{service}, reading them here is not a use of the
+    server: it is not written to the audit log or counted in the usage figures.
+    """
+    return await list_tools_for_viewing(db, request, current_user, service)
