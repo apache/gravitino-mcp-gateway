@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     # SQLite, MySQL: "mysql+pymysql://user:password@host:3306/database",
     # or PostgreSQL: "postgresql://user:password@host:5432/database".
     DATABASE_URL: str = "sqlite:///./mcp_gateway.db"
+    # At startup, "auto" applies pending migrations and "verify" refuses to start without
+    # them. The default is "verify" in production and "auto" elsewhere.
     DATABASE_MIGRATION_MODE: Literal["auto", "verify"] | None = None
     # TLS for MySQL and PostgreSQL, as in MySQL's --ssl-mode: PREFERRED uses TLS when the server
     # offers it. REQUIRED does not check the server certificate.

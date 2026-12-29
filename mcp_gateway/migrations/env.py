@@ -24,6 +24,7 @@ from sqlalchemy.engine import Connection
 
 from mcp_gateway import models
 from mcp_gateway.database import engine
+from mcp_gateway.migrations import VERSION_TABLE
 
 
 def _skip_empty_revision(
@@ -44,9 +45,11 @@ def _skip_empty_revision(
 
 def _run(connection: Connection) -> None:
     sqlite = connection.dialect.name == "sqlite"
+    in_transaction = connection.in_transaction()
     context.configure(
         connection=connection,
         target_metadata=models.Base.metadata,
+        version_table=VERSION_TABLE,
         compare_type=True,
         compare_server_default=True,
         process_revision_directives=_skip_empty_revision,
@@ -57,7 +60,7 @@ def _run(connection: Connection) -> None:
         transactional_ddl=True if sqlite else None,
     )
     with context.begin_transaction():
-        if sqlite:
+        if sqlite and not in_transaction:
             # pysqlite begins transactions only for DML, so DDL would autocommit.
             connection.exec_driver_sql("BEGIN")
         context.run_migrations()

@@ -16,3 +16,7 @@
 # under the License.
 
 """Alembic configuration and revisions for the gateway database."""
+
+# Not Alembic's default, alembic_version, which another application that shares
+# the database may use for its own revisions.
+VERSION_TABLE = "mcp_gateway_alembic_version"

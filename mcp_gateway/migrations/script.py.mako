@@ -15,6 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+<%!
+    def literal(value):
+        """The value in Python, with the quotes that black uses."""
+        return repr(value).replace("'", '"')
+%>\
 """${message}
 
 Revision ID: ${up_revision}
@@ -22,16 +27,18 @@ Revises: ${down_revision | comma,n}
 Create Date: ${create_date}
 """
 
-from alembic import op
 import sqlalchemy as sa
-${imports if imports else ""}
+from alembic import op
+% if imports:
+${imports}
+% endif
 
 # Alembic looks up these attributes by name.
 # pylint: disable=invalid-name
-revision = ${repr(up_revision)}
-down_revision = ${repr(down_revision)}
-branch_labels = ${repr(branch_labels)}
-depends_on = ${repr(depends_on)}
+revision = ${literal(up_revision)}
+down_revision = ${literal(down_revision)}
+branch_labels = ${literal(branch_labels)}
+depends_on = ${literal(depends_on)}
 # pylint: enable=invalid-name
 
 

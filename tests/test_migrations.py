@@ -18,22 +18,44 @@
 """Test installed revisions and adoption of the released 0.1.0 SQL schema."""
 
 import os
+import re
 import shutil
+import subprocess
+import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
+import isort
 import pytest
 from alembic import command
+from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, make_url, text
+from sqlalchemy import (
+    Column,
+    MetaData,
+    String,
+    create_engine,
+    event,
+    inspect,
+    make_url,
+    text,
+)
 from sqlalchemy.exc import OperationalError
 
 from mcp_gateway import main, migrate, migrations
 from mcp_gateway.config import settings
+from mcp_gateway.database import create_database_engine
+from mcp_gateway.migrations import VERSION_TABLE
+from mcp_gateway.migrations.versions import v010_baseline
 from mcp_gateway.models import Base
 
+from .conftest import TEST_DATABASE_URL
+
+# A mysql:// or a mariadb:// URL.
 _MYSQL_URL = os.environ.get("MCP_GATEWAY_MIGRATION_MYSQL_URL")
 _FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -41,6 +63,12 @@ _FIXTURES = Path(__file__).with_name("fixtures")
 @pytest.fixture(
     params=[
         "sqlite",
+        pytest.param(
+            "postgresql",
+            marks=pytest.mark.skipif(
+                not TEST_DATABASE_URL, reason="needs MCP_GATEWAY_TEST_DATABASE_URL"
+            ),
+        ),
         pytest.param(
             "mysql",
             marks=[
@@ -62,26 +90,39 @@ def fixture_database(request, tmp_path):
             engine.dispose()
         return
 
-    url = make_url(_MYSQL_URL)
+    url = make_url(TEST_DATABASE_URL if request.param == "postgresql" else _MYSQL_URL)
     name = f"gateway_migration_{uuid4().hex}"
-    admin = create_engine(url)
+    new_engine = (
+        (lambda url: create_database_engine(url.render_as_string(hide_password=False)))
+        if request.param == "postgresql"
+        else create_engine
+    )
+    # PostgreSQL creates and drops databases outside transactions only.
+    admin = new_engine(url).execution_options(isolation_level="AUTOCOMMIT")
     try:
-        with admin.begin() as connection:
+        with admin.connect() as connection:
             connection.exec_driver_sql(f"CREATE DATABASE {name}")
-        engine = create_engine(url.set(database=name))
+        # A pooled connection's check would begin a transaction before the drop.
+        admin.dispose()
+        engine = new_engine(url.set(database=name))
         try:
             yield engine
         finally:
             engine.dispose()
-            with admin.begin() as connection:
+            with admin.connect() as connection:
                 connection.exec_driver_sql(f"DROP DATABASE {name}")
     finally:
         admin.dispose()
 
 
 def _load_release(database):
-    fixture = _FIXTURES / f"schema-0.1.0-{database.dialect.name}.sql"
+    dialect = database.dialect.name
+    fixture = _FIXTURES / f"schema-0.1.0-{dialect.replace('mariadb', 'mysql')}.sql"
     sql = fixture.read_text(encoding="utf-8").strip().rstrip(";")
+    if dialect == "mariadb":
+        # 0.1.0 set the character set with a mysql:// URL only.
+        sql = re.sub(r"\)\s*CHARSET=utf8mb4 COLLATE utf8mb4_unicode_ci", ")", sql)
+        assert "CHARSET" not in sql
     with database.begin() as connection:
         for statement in sql.split(";\n\n"):
             connection.exec_driver_sql(statement)
@@ -95,12 +136,19 @@ _ADD_AND_ALTER_COLUMNS = """
 """
 
 
-def _add_test_revision(monkeypatch, tmp_path, upgrade=_ADD_AND_ALTER_COLUMNS):
-    """Exercise a pending DDL revision without adding a real schema change."""
+def _copy_revisions(monkeypatch, tmp_path):
+    """Migrate with a copy of the package's revisions, which a test can add to."""
     package = Path(migrations.__file__).parent
     scripts = shutil.copytree(package, tmp_path / "migrations")
     config = migrate.alembic_config()
     config.set_main_option("script_location", str(scripts))
+    monkeypatch.setattr(migrate, "alembic_config", lambda: config)
+    return config, scripts
+
+
+def _add_test_revision(monkeypatch, tmp_path, upgrade=_ADD_AND_ALTER_COLUMNS):
+    """Exercise a pending DDL revision without adding a real schema change."""
+    config, scripts = _copy_revisions(monkeypatch, tmp_path)
     previous = ScriptDirectory.from_config(config).get_current_head()
     (scripts / "versions" / "test_followup.py").write_text(
         "from alembic import op\n"
@@ -110,7 +158,6 @@ def _add_test_revision(monkeypatch, tmp_path, upgrade=_ADD_AND_ALTER_COLUMNS):
         f"def upgrade():{upgrade}",
         encoding="utf-8",
     )
-    monkeypatch.setattr(migrate, "alembic_config", lambda: config)
 
 
 def test_fresh_schema_matches_models_and_can_be_verified(database):
@@ -132,16 +179,12 @@ def test_fresh_schema_matches_models_and_can_be_verified(database):
             assert inspector.get_pk_constraint(name)["constrained_columns"] == list(
                 table.primary_key.columns.keys()
             )
-            if database.dialect.name == "mysql":
+            dialect = database.dialect.name
+            if dialect in ("mysql", "mariadb"):
                 options = inspector.get_table_options(name)
-                assert (
-                    options["mysql_default charset"]
-                    == table.dialect_options["mysql"]["charset"]
-                )
-                assert (
-                    options["mysql_collate"]
-                    == table.dialect_options["mysql"]["collate"]
-                )
+                assert options[f"{dialect}_default charset"] == "utf8mb4"
+                assert options[f"{dialect}_collate"] == "utf8mb4_unicode_ci"
+                assert table.dialect_options[dialect]["charset"] == "utf8mb4"
 
 
 def test_release_database_upgrades_through_pending_revision(
@@ -165,7 +208,7 @@ def test_release_database_upgrades_through_pending_revision(
     _add_test_revision(monkeypatch, tmp_path)
     with pytest.raises(migrate.MigrationError, match="unversioned.*migrate"):
         migrate.ensure_schema(database, auto=False)
-    assert "alembic_version" not in inspect(database).get_table_names()
+    assert VERSION_TABLE not in inspect(database).get_table_names()
 
     migrate.ensure_schema(database, auto=True)
     migrate.ensure_schema(database, auto=True)
@@ -173,7 +216,7 @@ def test_release_database_upgrades_through_pending_revision(
     with database.connect() as connection:
         assert (
             connection.execute(
-                text("SELECT version_num FROM alembic_version")
+                text(f"SELECT version_num FROM {VERSION_TABLE}")
             ).scalar_one()
             == "test_followup"
         )
@@ -210,7 +253,7 @@ def test_failed_sqlite_revision_leaves_no_partial_changes(tmp_path, monkeypatch)
         with engine.connect() as connection:
             assert (
                 connection.execute(
-                    text("SELECT version_num FROM alembic_version")
+                    text(f"SELECT version_num FROM {VERSION_TABLE}")
                 ).scalar_one()
                 == "gateway_0_1_0"
             )
@@ -239,14 +282,16 @@ def test_mismatched_unversioned_schema_is_not_stamped(database, legacy_schema, p
     ) as e:
         migrate.ensure_schema(database, auto=True)
     assert problem in str(e.value)
-    assert "alembic_version" not in inspect(database).get_table_names()
+    assert VERSION_TABLE not in inspect(database).get_table_names()
 
 
 @pytest.mark.parametrize("auto", [False, True])
 def test_unknown_revision_is_rejected(database, auto):
     migrate.ensure_schema(database, auto=True)
     with database.begin() as connection:
-        connection.exec_driver_sql("UPDATE alembic_version SET version_num = 'unknown'")
+        connection.exec_driver_sql(
+            f"UPDATE {VERSION_TABLE} SET version_num = 'unknown'"
+        )
     with pytest.raises(migrate.MigrationError, match="revision unknown"):
         migrate.ensure_schema(database, auto=auto)
 
@@ -270,6 +315,177 @@ async def test_verify_mode_stops_startup_before_using_a_pending_database(
     finally:
         engine.dispose()
     register.assert_not_called()
+
+
+def _index_audit_logs(database, unique=""):
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            f"CREATE {unique} INDEX my_audit_perf ON audit_logs (service, created_at)"
+        )
+
+
+def test_an_index_that_an_operator_added_is_kept(database, caplog):
+    _load_release(database)
+    _index_audit_logs(database)
+
+    migrate.ensure_schema(database, auto=True)
+
+    assert "my_audit_perf on audit_logs" in caplog.text
+    indexes = {i["name"] for i in inspect(database).get_indexes("audit_logs")}
+    assert "my_audit_perf" in indexes
+
+
+def test_an_extra_unique_index_is_a_difference_to_fix(database):
+    """Unlike other indexes, it can refuse rows that the gateway writes."""
+    _load_release(database)
+    _index_audit_logs(database, "UNIQUE")
+
+    with pytest.raises(migrate.MigrationError) as error:
+        migrate.ensure_schema(database, auto=True)
+
+    message = str(error.value)
+    assert "audit_logs my_audit_perf (service, created_at)" in message
+    assert "Fix the differences listed" in message
+    assert VERSION_TABLE not in inspect(database).get_table_names()
+
+
+def test_another_applications_revision_is_not_the_gateways(database):
+    """Applications that use Alembic too can share the gateway's database."""
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"
+        )
+        connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('theirs')")
+
+    migrate.ensure_schema(database, auto=True)
+    migrate.ensure_schema(database, auto=False)
+
+    with database.connect() as connection:
+        rows = connection.exec_driver_sql("SELECT version_num FROM alembic_version")
+        assert rows.scalars().all() == ["theirs"]
+
+
+def test_a_table_in_another_character_set(database, caplog):
+    """An error where 0.1.0 set it, and a warning where it left it to the database."""
+    dialect = database.dialect.name
+    if dialect not in ("mysql", "mariadb"):
+        pytest.skip("needs MySQL or MariaDB")
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            "ALTER TABLE users CONVERT TO CHARACTER SET latin1 COLLATE latin1_swedish_ci"
+        )
+    fix = (
+        "ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+    )
+
+    if dialect == "mysql":
+        with pytest.raises(migrate.MigrationError, match=fix):
+            migrate.ensure_schema(database, auto=True)
+        with database.begin() as connection:
+            connection.exec_driver_sql(fix)
+    migrate.ensure_schema(database, auto=True)
+    migrate.ensure_schema(database, auto=False)
+
+    assert (fix in caplog.text) == (dialect == "mariadb")
+
+
+def test_a_generated_revision_applies_and_passes_lint(database, monkeypatch, tmp_path):
+    config, scripts = _copy_revisions(monkeypatch, tmp_path)
+    migrate.ensure_schema(database, auto=True)
+    changed = MetaData()
+    for table in Base.metadata.tables.values():
+        table.to_metadata(changed)
+    changed.tables["audit_logs"].append_column(Column("test_label", String(50)))
+    monkeypatch.setattr(Base, "metadata", changed)
+
+    with database.connect() as connection:
+        config.attributes["connection"] = connection
+        script = command.revision(config, message="Add a label", autogenerate=True)
+    migrate.ensure_schema(database, auto=True)
+
+    with database.connect() as connection:
+        config.attributes["connection"] = connection
+        command.check(config)
+    columns = {c["name"]: c for c in inspect(database).get_columns("audit_logs")}
+    assert columns["test_label"]["nullable"]
+
+    generated = Path(script.path)
+    assert generated.parent == scripts / "versions"
+    assert re.fullmatch(r"v\d{8}_\d{4}_[0-9a-f]+_add_a_label", generated.stem)
+    assert isort.check_code(generated.read_text(encoding="utf-8"), profile="black")
+    root = Path(__file__).parents[1]
+    lint = subprocess.run(
+        [sys.executable, "-m", "pylint", f"--rcfile={root / 'pylintrc'}", generated],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lint.returncode == 0, lint.stdout
+
+
+def test_processes_that_migrate_together_all_succeed(database):
+    """As replicas do that start in auto mode, each with a lock of its own."""
+    _load_release(database)
+    environment = {
+        **os.environ,
+        "DATABASE_URL": database.url.render_as_string(hide_password=False),
+    }
+    if database.dialect.name in ("mysql", "mariadb"):
+        environment["DATABASE_SSL_MODE"] = "PREFERRED"
+    processes = [
+        subprocess.Popen(  # pylint: disable=consider-using-with
+            [sys.executable, "-m", "mcp_gateway.migrate"],
+            env=environment,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    errors = [process.communicate(timeout=60)[1] for process in processes]
+
+    assert [process.returncode for process in processes] == [0] * 4, errors
+    assert sum("Recording the existing" in error for error in errors) == 1
+    migrate.ensure_schema(database, auto=False)
+
+
+def _default_to_repeatable_read(dbapi_connection, _record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("SET default_transaction_isolation = 'repeatable read'")
+    cursor.close()
+    dbapi_connection.commit()
+
+
+def test_a_replica_that_waited_sees_what_another_migrated(database):
+    """Also in a database where a transaction keeps the view it starts with."""
+    if database.dialect.name == "sqlite":
+        pytest.skip("SQLite has no migration lock")
+    if database.dialect.name == "postgresql":
+        event.listen(database, "connect", _default_to_repeatable_read)
+    script = ScriptDirectory.from_config(migrate.alembic_config())
+    lock = (
+        migrate._lock_postgresql  # pylint: disable=protected-access
+        if database.dialect.name == "postgresql"
+        else migrate._lock_mysql  # pylint: disable=protected-access
+    )
+    with ThreadPoolExecutor(1) as pool, database.connect() as other:
+        assert lock(other)
+        other.commit()
+        try:
+            replica = pool.submit(migrate.ensure_schema, database, auto=True)
+            time.sleep(1)
+            assert not replica.done()
+            assert not inspect(database).get_table_names()
+            v010_baseline.metadata.create_all(other)
+            MigrationContext.configure(
+                other, opts={"version_table": VERSION_TABLE}
+            ).stamp(script, script.get_current_head())
+            other.commit()
+        finally:
+            migrate._unlock(other)  # pylint: disable=protected-access
+        replica.result(timeout=10)
+    migrate.ensure_schema(database, auto=False)
 
 
 def test_concurrent_startups_migrate_once(tmp_path):
@@ -296,10 +512,24 @@ def test_concurrent_startups_migrate_once(tmp_path):
             database.dispose()
 
 
-def test_mysql_lock_timeout_stops_the_migration():
+@pytest.mark.parametrize(
+    "dialect, answer", [("mysql", 0), ("mariadb", 0), ("postgresql", False)]
+)
+def test_a_lock_that_stays_taken_stops_the_migration(monkeypatch, dialect, answer):
+    monkeypatch.setattr(migrate, "_LOCK_TIMEOUT_SECONDS", 0)
     connection = MagicMock()
-    connection.dialect.name = "mysql"
-    connection.execute.return_value.scalar.return_value = 0
+    connection.dialect.name = dialect
+    connection.execute.return_value.scalar.return_value = answer
     with pytest.raises(migrate.MigrationError, match="migration lock"):
         with migrate._exclusive(connection):  # pylint: disable=protected-access
             pytest.fail("The lock was not acquired")
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "mariadb", "postgresql"])
+def test_a_lock_that_cannot_be_released_is_not_returned_to_the_pool(dialect):
+    connection = MagicMock()
+    connection.dialect.name = dialect
+    connection.execute.return_value.scalar.return_value = 1
+    with migrate._exclusive(connection):  # pylint: disable=protected-access
+        connection.execute.side_effect = OperationalError("SELECT", {}, Exception())
+    connection.invalidate.assert_called_once()

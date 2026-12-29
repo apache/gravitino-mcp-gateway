@@ -32,6 +32,14 @@ depends_on = None
 # Python-side ORM defaults from the release did not create database defaults.
 metadata = sa.MetaData()
 
+# 0.1.0 set only the mysql_ options, which a mariadb:// URL doesn't use: there its
+# tables have the database's own character set. New databases get utf8mb4 in both.
+_TABLE_OPTIONS = {
+    "mysql_charset": "utf8mb4",
+    "mysql_collate": "utf8mb4_unicode_ci",
+    "mariadb_charset": "utf8mb4",
+    "mariadb_collate": "utf8mb4_unicode_ci",
+}
 
 sa.Table(
     "users",
@@ -48,8 +56,7 @@ sa.Table(
     sa.UniqueConstraint("email"),
     sa.Index("ix_users_id", "id"),
     sa.Index("ix_users_username", "username", unique=True),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -77,8 +84,7 @@ sa.Table(
     sa.Index("ix_audit_logs_tool_name", "tool_name"),
     sa.Index("ix_audit_logs_user_id", "user_id"),
     sa.Index("ix_audit_logs_username", "username"),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -100,8 +106,7 @@ sa.Table(
     sa.Index("ix_device_codes_device_code", "device_code", unique=True),
     sa.Index("ix_device_codes_id", "id"),
     sa.Index("ix_device_codes_user_code", "user_code", unique=True),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -132,8 +137,7 @@ sa.Table(
     sa.Column("updated_at", sa.DateTime()),
     sa.Index("ix_mcp_catalog_id", "id"),
     sa.Index("ix_mcp_catalog_service_id", "service_id", unique=True),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -147,8 +151,7 @@ sa.Table(
     sa.Column("expires_at", sa.DateTime(), nullable=False),
     sa.Index("ix_oauth_states_id", "id"),
     sa.Index("ix_oauth_states_state", "state", unique=True),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -164,8 +167,7 @@ sa.Table(
     sa.Column("updated_at", sa.DateTime()),
     sa.UniqueConstraint("user_id", "service", name="unique_user_service_token"),
     sa.Index("ix_oauth_tokens_id", "id"),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -187,8 +189,7 @@ sa.Table(
         "service_account_name",
         unique=True,
     ),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -203,8 +204,7 @@ sa.Table(
     sa.Column("status", sa.String(length=20)),
     sa.Column("expires_at", sa.DateTime(), nullable=False),
     sa.Column("created_at", sa.DateTime()),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -224,8 +224,7 @@ sa.Table(
     sa.Index("ix_mcp_access_requests_requested_at", "requested_at"),
     sa.Index("ix_mcp_access_requests_status", "status"),
     sa.Index("ix_mcp_access_requests_user_id", "user_id"),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 sa.Table(
@@ -241,8 +240,7 @@ sa.Table(
     sa.Index("ix_mcp_user_permissions_id", "id"),
     sa.Index("ix_mcp_user_permissions_mcp_id", "mcp_id"),
     sa.Index("ix_mcp_user_permissions_user_id", "user_id"),
-    mysql_charset="utf8mb4",
-    mysql_collate="utf8mb4_unicode_ci",
+    **_TABLE_OPTIONS,
 )
 
 

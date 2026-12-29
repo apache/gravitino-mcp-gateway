@@ -100,6 +100,7 @@ from mcp_gateway.database import (
 )
 from mcp_gateway.main import app
 from mcp_gateway.migrate import ensure_schema
+from mcp_gateway.migrations import VERSION_TABLE
 from mcp_gateway.models import MCPCatalog, MCPUserPermission, User
 from mcp_gateway.oauth_auth import get_user_from_bearer_token
 
@@ -135,7 +136,7 @@ def drop_schema(server_engine) -> None:
     """Leave the test server's database as empty as it was."""
     Base.metadata.drop_all(bind=server_engine)
     with server_engine.begin() as connection:
-        connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        connection.execute(text(f"DROP TABLE IF EXISTS {VERSION_TABLE}"))
 
 
 def _empty_tables(server_engine) -> None:

@@ -24,16 +24,13 @@ import socket
 import ssl
 from typing import Any, Optional
 
-from sqlalchemy import URL, Engine, create_engine, event, make_url, text
+from sqlalchemy import URL, Engine, create_engine, event, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from .config import settings
 from .json_safe import json_safe, text_safe
-
-# Held while a replica creates the tables in PostgreSQL. Any fixed number does.
-_CREATE_TABLES_LOCK = 4703913276504197
 
 
 def _with_utf8mb4(url: str) -> str:
@@ -200,10 +197,14 @@ SessionLocal = sessionmaker(  # pylint: disable=invalid-name
     autocommit=False, autoflush=False, expire_on_commit=False, bind=engine
 )
 
-# MySQL tables hold any Unicode text. Other databases ignore mysql_ options.
+# MySQL and MariaDB tables hold any Unicode text. SQLAlchemy reads the mysql_
+# options for a mysql:// URL and the mariadb_ options for a mariadb:// URL; other
+# databases ignore both.
 MYSQL_TABLE_OPTIONS = {
     "mysql_charset": "utf8mb4",
     "mysql_collate": "utf8mb4_unicode_ci",
+    "mariadb_charset": "utf8mb4",
+    "mariadb_collate": "utf8mb4_unicode_ci",
 }
 
 
@@ -214,25 +215,6 @@ class Base(DeclarativeBase):  # pylint: disable=too-few-public-methods
     """
 
     __table_args__ = MYSQL_TABLE_OPTIONS
-
-
-def create_tables(bind: Engine) -> None:
-    """Create the tables that don't exist yet.
-
-    In PostgreSQL, replicas that start together would fail on each other's
-    half-created tables, so one creates them while the others wait. Whatever the
-    database's default isolation, those then see the tables that the first made.
-    """
-    postgresql = bind.dialect.name == "postgresql"
-    if postgresql:
-        bind = bind.execution_options(isolation_level="READ COMMITTED")
-    with bind.begin() as connection:
-        if postgresql:
-            connection.execute(
-                text("SELECT pg_advisory_xact_lock(:lock)"),
-                {"lock": _CREATE_TABLES_LOCK},
-            )
-        Base.metadata.create_all(bind=connection)
 
 
 def get_db():

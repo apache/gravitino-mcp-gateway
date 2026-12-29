@@ -20,6 +20,7 @@
 import logging
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,18 +31,30 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy import inspect, text
+from sqlalchemy import Index, inspect, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.schema import Constraint
 
 from . import models
 from .database import engine
+from .migrations import VERSION_TABLE
 from .migrations.versions import v010_baseline
 
 logger = logging.getLogger(__name__)
 _RUN_MIGRATIONS = "python -m mcp_gateway.migrate"
+# The migration lock: a name in MySQL and MariaDB, a number in PostgreSQL. Any fixed
+# number does.
 _LOCK_NAME = "gravitino_mcp_gateway_schema"
+_POSTGRESQL_LOCK = 4703913276504197
 _LOCK_TIMEOUT_SECONDS = 120
+_LOCK_POLL_SECONDS = 0.2
+_MYSQL_DIALECTS = ("mysql", "mariadb")
+_FIX_DIFFERENCES = (
+    "Nothing was changed. Fix the differences listed here, or point DATABASE_URL at "
+    "the right database, then run the migration again."
+)
 _PROCESS_LOCK = threading.Lock()
 
 
@@ -58,8 +71,55 @@ def _describe(difference) -> str:
     """Name an Alembic autogenerate difference, such as "remove_column users x"."""
     # A column's differences come as a list of tuples about that one column.
     kind, *args = difference[0] if isinstance(difference, list) else difference
-    names = [a if isinstance(a, str) else getattr(a, "name", None) for a in args]
+    names = []
+    for arg in args:
+        if isinstance(arg, (Constraint, Index)):
+            # Many constraints have no name, so say what they cover.
+            columns = ", ".join(column.name for column in arg.columns)
+            names += [arg.table.name, arg.name, f"({columns})"]
+        else:
+            names.append(arg if isinstance(arg, str) else getattr(arg, "name", None))
     return " ".join([kind, *(n for n in names if isinstance(n, str))])
+
+
+def _is_extra_index(difference) -> bool:
+    """Whether this is an index that an operator added, which changes no results."""
+    return difference[0] == "remove_index" and not difference[1].unique
+
+
+def _check_table_options(inspector: Inspector) -> None:
+    """Compare what Alembic does not: MySQL's character sets and collations."""
+    dialect = inspector.dialect.name
+    if dialect not in _MYSQL_DIALECTS:
+        return
+    fixes = []
+    for name, table in v010_baseline.metadata.tables.items():
+        actual = inspector.get_table_options(name)
+        expected = table.dialect_options[dialect]
+        charset, collation = expected["charset"], expected["collate"]
+        if (
+            actual.get(f"{dialect}_default charset"),
+            actual.get(f"{dialect}_collate"),
+        ) != (charset, collation):
+            fixes.append(
+                f"ALTER TABLE {name} CONVERT TO CHARACTER SET {charset} "
+                f"COLLATE {collation}"
+            )
+    if not fixes:
+        return
+    if dialect == "mariadb":
+        # With a mariadb:// URL, 0.1.0 itself left them to the database's defaults.
+        logger.warning(
+            "Tables use the database's own character set or collation, and may not "
+            "hold all Unicode text. To change them, stop the gateway and run: %s",
+            "; ".join(fixes),
+        )
+        return
+    raise MigrationError(
+        "Unversioned gateway database differs from 0.1.0 in character sets or "
+        f"collations. Changes that would match it: {'; '.join(fixes)}. "
+        f"{_FIX_DIFFERENCES}"
+    )
 
 
 def _check_legacy_schema(connection: Connection) -> bool:
@@ -77,12 +137,13 @@ def _check_legacy_schema(connection: Connection) -> bool:
             "Unversioned gateway database does not match 0.1.0. "
             f"Missing tables: {', '.join(sorted(missing)) or 'none'}. "
             f"Unexpected gateway tables: {', '.join(sorted(unexpected)) or 'none'}. "
-            "Check the database and restore a verified backup if needed."
+            f"{_FIX_DIFFERENCES}"
         )
 
     context = MigrationContext.configure(
         connection,
         opts={
+            "version_table": VERSION_TABLE,
             "compare_type": True,
             "compare_server_default": True,
             "include_name": lambda name, kind, _parents: (
@@ -91,39 +152,50 @@ def _check_legacy_schema(connection: Connection) -> bool:
         },
     )
     differences = compare_metadata(context, v010_baseline.metadata)
+    extra_indexes = [d for d in differences if _is_extra_index(d)]
+    if extra_indexes:
+        logger.warning(
+            "Keeping indexes that 0.1.0 did not create: %s",
+            ", ".join(f"{d[1].name} on {d[1].table.name}" for d in extra_indexes),
+        )
+    differences = [d for d in differences if not _is_extra_index(d)]
     if differences:
         raise MigrationError(
             "Unversioned gateway database differs from 0.1.0. Changes that would "
             f"match it: {'; '.join(_describe(d) for d in differences)}. "
-            "Check the database and restore a verified backup if needed."
+            f"{_FIX_DIFFERENCES}"
         )
 
-    # Alembic autogenerate does not compare primary keys or MySQL table options.
+    # Alembic autogenerate does not compare primary keys either.
     for name, table in v010_baseline.metadata.tables.items():
         primary_key = inspector.get_pk_constraint(name)["constrained_columns"]
         if primary_key != list(table.primary_key.columns.keys()):
-            raise MigrationError(f"Unexpected 0.1.0 primary key on table {name}.")
-        if connection.dialect.name == "mysql":
-            options = inspector.get_table_options(name)
-            if (
-                options.get("mysql_default charset")
-                != table.dialect_options["mysql"]["charset"]
-                or options.get("mysql_collate")
-                != table.dialect_options["mysql"]["collate"]
-            ):
-                raise MigrationError(
-                    f"Unexpected 0.1.0 charset or collation on table {name}."
-                )
+            raise MigrationError(
+                f"Unversioned gateway database differs from 0.1.0. The primary key of "
+                f"{name} is ({', '.join(primary_key)}), not "
+                f"({', '.join(table.primary_key.columns.keys())}). {_FIX_DIFFERENCES}"
+            )
+    _check_table_options(inspector)
     return True
 
 
 def _current_revisions(connection: Connection) -> tuple[str, ...]:
-    """Read the stored revisions, ending the read's implicit transaction."""
+    """Read the stored revisions."""
     try:
-        return MigrationContext.configure(connection).get_current_heads()
+        return MigrationContext.configure(
+            connection, opts={"version_table": VERSION_TABLE}
+        ).get_current_heads()
     finally:
-        # A MySQL read snapshot would otherwise hide what another replica
-        # migrated while this one waited for the lock.
+        _end_read(connection)
+
+
+def _end_read(connection: Connection) -> None:
+    """End the implicit transaction of a read, so that Alembic begins its own.
+
+    Its snapshot would also hide what another replica migrated while this one
+    waited for the lock. SQLite's only transaction is the whole migration's.
+    """
+    if connection.dialect.name != "sqlite":
         connection.rollback()
 
 
@@ -144,24 +216,72 @@ def _check_known(script: ScriptDirectory, current: tuple[str, ...], head: str) -
             ) from exc
 
 
+def _lock_mysql(connection: Connection) -> bool:
+    """Take the migration lock in MySQL or MariaDB, if it is free in time."""
+    return (
+        connection.execute(
+            text("SELECT GET_LOCK(:name, :timeout)"),
+            {"name": _LOCK_NAME, "timeout": _LOCK_TIMEOUT_SECONDS},
+        ).scalar()
+        == 1
+    )
+
+
+def _lock_postgresql(connection: Connection) -> bool:
+    """Take the migration lock in PostgreSQL, if it is free in time.
+
+    The session holds it, not the transaction, because a migration takes several.
+    """
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while not connection.execute(
+        text("SELECT pg_try_advisory_lock(:lock)"), {"lock": _POSTGRESQL_LOCK}
+    ).scalar():
+        connection.rollback()
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_LOCK_POLL_SECONDS)
+    return True
+
+
+def _unlock(connection: Connection) -> None:
+    """Release the migration lock, which outlives the transaction that took it."""
+    try:
+        connection.rollback()
+        if connection.dialect.name == "postgresql":
+            connection.execute(
+                text("SELECT pg_advisory_unlock(:lock)"), {"lock": _POSTGRESQL_LOCK}
+            )
+        else:
+            connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": _LOCK_NAME})
+        connection.rollback()
+    except SQLAlchemyError:
+        # The pool would keep the connection open, and the lock with it.
+        logger.warning("Could not release the schema migration lock")
+        connection.invalidate()
+
+
 @contextmanager
 def _exclusive(connection: Connection) -> Iterator[None]:
     """Let one migrator at a time change the schema.
 
     The lock covers threads of this process, because Alembic's environment is
-    process-global, and replicas sharing a MySQL database. SQLite serves one
-    process; several need the separate migrate command.
+    process-global, and replicas sharing a MySQL, MariaDB or PostgreSQL database.
+    In SQLite, one transaction holds the write lock from the check of the old
+    schema to the last revision, so other processes wait or fail unchanged.
     """
     with _PROCESS_LOCK:
-        if connection.dialect.name != "mysql":
-            yield
+        if connection.dialect.name == "sqlite":
+            connection.rollback()
+            with connection.begin():
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                yield
             return
-        acquired = connection.execute(
-            text("SELECT GET_LOCK(:name, :timeout)"),
-            {"name": _LOCK_NAME, "timeout": _LOCK_TIMEOUT_SECONDS},
-        ).scalar()
+        lock = (
+            _lock_postgresql if connection.dialect.name == "postgresql" else _lock_mysql
+        )
+        acquired = lock(connection)
         connection.rollback()
-        if acquired != 1:
+        if not acquired:
             raise MigrationError(
                 f"Another process held the schema migration lock for over "
                 f"{_LOCK_TIMEOUT_SECONDS} seconds. Check for a stuck migration "
@@ -170,14 +290,7 @@ def _exclusive(connection: Connection) -> Iterator[None]:
         try:
             yield
         finally:
-            try:
-                connection.rollback()
-                connection.execute(
-                    text("SELECT RELEASE_LOCK(:name)"), {"name": _LOCK_NAME}
-                )
-            except SQLAlchemyError:
-                # Closing the connection releases the lock as well.
-                logger.warning("Could not release the schema migration lock")
+            _unlock(connection)
 
 
 def ensure_schema(database: Engine, *, auto: bool) -> None:
@@ -207,7 +320,7 @@ def ensure_schema(database: Engine, *, auto: bool) -> None:
                 return
             _check_known(script, current, head)
             legacy = not current and _check_legacy_schema(connection)
-            connection.rollback()
+            _end_read(connection)
             config.attributes["connection"] = connection
             if legacy:
                 logger.info(
