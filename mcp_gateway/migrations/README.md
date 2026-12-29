@@ -58,5 +58,16 @@ uv run python -m mcp_gateway.migrate
 uv run alembic -c mcp_gateway/migrations/alembic.ini check
 ```
 
+## Keep one chain
+
+Each revision names the one before it in `down_revision`. Alembic generates the
+revision IDs; keep them.
+
+- Don't change a revision that has been merged, because databases may already
+  record it. Add another one.
+- If another revision was merged while yours was in review, rebase and set your
+  `down_revision` to its ID. Two revisions that follow the same one stop every
+  migration.
+
 For deployed databases, follow the
 [database setup and upgrade guide](../../docs/gravitino-mcp-gateway.md#database-setup-and-upgrades).

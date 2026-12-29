@@ -168,7 +168,8 @@ REVOKE CONNECT ON DATABASE mcp_gateway FROM PUBLIC;
 PostgreSQL lets every user connect to a new database, so revoke `CONNECT` on Gravitino's database
 from `PUBLIC` too, after granting it to Gravitino's own user.
 
-Then point the gateway at it. The gateway creates its tables when it starts:
+Then point the gateway at it, and create its tables with the migration command in
+[Database setup and upgrades](#database-setup-and-upgrades):
 
 ```text
 DATABASE_URL=postgresql://mcp_gateway:<password>@postgresql.example.com:5432/mcp_gateway
@@ -238,6 +239,10 @@ For a new deployment, point `DATABASE_URL` at an empty MySQL, MariaDB or Postgre
 must already exist, or at a persistent SQLite file. Run the migration command from the release you
 will deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
 
+Outside production, `DATABASE_MIGRATION_MODE` is `auto` by default: the gateway creates its tables,
+and applies a new release's migrations, when it starts. Back up a database that you want to keep
+before starting a new release.
+
 Follow these steps to upgrade an existing 0.1.0 or later deployment.
 
 1. Stop **all** gateway processes that use the database. Don't upgrade replica by replica: a
@@ -271,7 +276,8 @@ python -m mcp_gateway.migrate
 DATABASE_MIGRATION_MODE=verify uvicorn mcp_gateway.main:app
 ```
 
-With Docker, use the same image tag and mounts for the migration and the gateway. In this example,
+With Docker, use the same image tag and mounts for the migration and the gateway. Name the release
+you are upgrading to, not `latest`, which can be an older image that Docker already has. In this example,
 `gateway-data` is the volume that holds the SQLite database. Use your existing volume or bind mount
 when upgrading an installation. If 0.1.0 wrote SQLite into the container's writable layer, use
 `docker cp` to copy `/opt/mcp-gateway/data/` out of the stopped container before removing it.
@@ -282,7 +288,7 @@ docker run --rm --env-file gateway.env \
   -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
   -v gateway-data:/opt/mcp-gateway/data \
   --entrypoint /opt/mcp-gateway/.venv/bin/python \
-  apache/gravitino-mcp-gateway:latest -m mcp_gateway.migrate
+  apache/gravitino-mcp-gateway:<release> -m mcp_gateway.migrate
 ```
 
 If a migration fails, keep the gateway stopped and inspect the error. On SQLite and PostgreSQL, the
