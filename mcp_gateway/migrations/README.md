@@ -36,6 +36,13 @@ uv run python -m mcp_gateway.migrate
 uv run alembic -c mcp_gateway/migrations/alembic.ini revision --autogenerate -m "describe the change"
 ```
 
+Autogeneration ignores tables that no model has, because other applications can
+share the database. To drop a gateway table whose model you removed, name it:
+
+```sh
+uv run alembic -c mcp_gateway/migrations/alembic.ini -x remove-table=old_table revision --autogenerate -m "drop old_table"
+```
+
 Alembic names new files with a timestamp, revision ID, and description.
 Autogeneration skips writing a file if the models match the schema. Review each
 candidate for data preservation and compatibility with every supported database.

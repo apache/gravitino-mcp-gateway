@@ -90,6 +90,10 @@ jobs:
           OIDC_JWKS_URI: https://idp.example.com/jwks
         run: |
           uv build
+          # The tests in the sdist read these files.
+          tar -tzf dist/*.tar.gz > "$RUNNER_TEMP/sdist-files"
+          grep -q '/pylintrc$' "$RUNNER_TEMP/sdist-files"
+          grep -q '/tests/fixtures/schema-0.1.0-sqlite.sql$' "$RUNNER_TEMP/sdist-files"
           uv venv "$RUNNER_TEMP/migration-wheel"
           uv pip install --python "$RUNNER_TEMP/migration-wheel/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"

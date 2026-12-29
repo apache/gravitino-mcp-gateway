@@ -20,12 +20,14 @@
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
@@ -45,6 +47,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from mcp_gateway import main, migrate, migrations
 from mcp_gateway.config import settings
@@ -174,6 +177,11 @@ def test_fresh_schema_matches_models_and_can_be_verified(database):
         config.attributes["connection"] = connection
         command.check(config)
         inspector = inspect(connection)
+        # Autogeneration ignores a table that a revision forgot to drop.
+        assert set(inspector.get_table_names()) == {
+            *Base.metadata.tables,
+            VERSION_TABLE,
+        }
         # Cover schema properties that Alembic's model check does not compare.
         for name, table in Base.metadata.tables.items():
             assert inspector.get_pk_constraint(name)["constrained_columns"] == list(
@@ -349,6 +357,88 @@ def test_an_extra_unique_index_is_a_difference_to_fix(database):
     assert VERSION_TABLE not in inspect(database).get_table_names()
 
 
+def _recreate_audit_logs(database, old, new):
+    """Change what SQLite can't alter, by creating the empty table again."""
+    with database.begin() as connection:
+        ddl = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE name = 'audit_logs'"
+        ).scalar_one()
+        indexes = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'audit_logs' "
+            "AND type = 'index' AND sql IS NOT NULL"
+        ).scalars()
+        statements = ["DROP TABLE audit_logs", ddl.replace(old, new, 1), *indexes]
+        assert old in ddl
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+
+
+def _refusal(database):
+    with pytest.raises(migrate.MigrationError) as error:
+        migrate.ensure_schema(database, auto=True)
+    assert VERSION_TABLE not in inspect(database).get_table_names()
+    return str(error.value)
+
+
+def test_a_check_constraint_is_a_difference_to_fix(database):
+    _load_release(database)
+    if database.dialect.name == "sqlite":
+        # On a line of its own, where SQLAlchemy doesn't see it.
+        _recreate_audit_logs(
+            database, "PRIMARY KEY (id)", "PRIMARY KEY (id), check\n(service <> '')"
+        )
+    else:
+        with database.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE audit_logs ADD CONSTRAINT my_check CHECK (service <> '')"
+            )
+    assert "audit_logs has a CHECK constraint" in _refusal(database)
+
+
+def test_the_word_check_elsewhere_is_no_constraint(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
+    try:
+        _load_release(engine)
+        _recreate_audit_logs(
+            engine,
+            "PRIMARY KEY (id)",
+            "PRIMARY KEY (id) -- CHECK (it)\n/* CHECK (it) */",
+        )
+        migrate.ensure_schema(engine, auto=True)
+    finally:
+        engine.dispose()
+
+
+def test_a_primary_key_that_does_not_number_rows_is_a_difference_to_fix(database):
+    _load_release(database)
+    if database.dialect.name == "sqlite":
+        # Only the exact type INTEGER makes it the rowid.
+        _recreate_audit_logs(database, "id INTEGER NOT NULL", "id INT NOT NULL")
+    else:
+        change = (
+            "ALTER COLUMN id DROP DEFAULT"
+            if database.dialect.name == "postgresql"
+            else "MODIFY id INTEGER NOT NULL"
+        )
+        with database.begin() as connection:
+            connection.exec_driver_sql(f"ALTER TABLE audit_logs {change}")
+    message = _refusal(database)
+    assert "the primary key of audit_logs does not number new rows" in message
+
+
+def test_a_unique_index_on_an_expression_is_a_difference_to_fix(database):
+    if database.dialect.name in ("mysql", "mariadb"):
+        with database.connect() as connection:
+            if connection.dialect.is_mariadb:
+                pytest.skip("MariaDB has no indexes on expressions")
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX my_lower ON audit_logs ((lower(service)))"
+        )
+    assert "my_lower" in _refusal(database)
+
+
 def test_a_changed_column_is_described_with_both_values(database):
     if database.dialect.name == "sqlite":
         pytest.skip("SQLite can't change a column")
@@ -462,6 +552,67 @@ def test_a_generated_revision_applies_and_passes_lint(database, monkeypatch, tmp
         check=False,
     )
     assert lint.returncode == 0, lint.stdout
+
+
+def test_autogeneration_leaves_other_applications_tables(
+    database, monkeypatch, tmp_path
+):
+    config, scripts = _copy_revisions(monkeypatch, tmp_path)
+    migrate.ensure_schema(database, auto=True)
+    with database.begin() as connection:
+        for table in ("alembic_version", "their_table"):
+            connection.exec_driver_sql(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+    before = set((scripts / "versions").glob("*.py"))
+
+    with database.connect() as connection:
+        config.attributes["connection"] = connection
+        command.check(config)
+        config.cmd_opts = SimpleNamespace(autogenerate=True, x=None)
+        command.revision(config, message="Nothing", autogenerate=True)
+        assert set((scripts / "versions").glob("*.py")) == before
+
+        # A gateway table whose model was removed is dropped when it is named.
+        config.cmd_opts = SimpleNamespace(
+            autogenerate=True, x=["remove-table=their_table"]
+        )
+        script = command.revision(config, message="Drop it", autogenerate=True)
+    generated = Path(script.path).read_text(encoding="utf-8")
+    upgrade = generated.partition("def upgrade")[2].partition("def downgrade")[0]
+    assert re.findall(r"drop_table\('(\w+)'\)", upgrade) == ["their_table"]
+
+
+@pytest.mark.parametrize("version", [sqlite3.sqlite_version_info, (3, 35, 0)])
+def test_sessions_in_memory_do_not_share_a_transaction(monkeypatch, version):
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", version)
+    engine = create_database_engine("sqlite:///:memory:")
+    other = create_database_engine("sqlite:///:memory:")
+    insert = text("INSERT INTO users (username, email) VALUES ('a', 'a@example.com')")
+    count = text("SELECT count(*) FROM users")
+
+    def finish_another_session(action):
+        with Session(engine) as session:
+            session.execute(text("SELECT 1"))
+            getattr(session, action)()
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            # The schema that one thread creates is there for the others.
+            pool.submit(migrate.ensure_schema, engine, auto=True).result()
+            with Session(engine) as owner:
+                owner.execute(insert)
+                pool.submit(finish_another_session, "commit").result()
+                owner.rollback()
+                assert owner.execute(count).scalar_one() == 0
+                owner.execute(insert)
+                pool.submit(finish_another_session, "rollback").result()
+                owner.commit()
+            engine.pool.dispose()
+            with Session(engine) as session:
+                assert session.execute(count).scalar_one() == 1
+        assert not inspect(other).get_table_names()
+    finally:
+        engine.dispose()
+        other.dispose()
 
 
 def test_processes_that_migrate_together_all_succeed(database):

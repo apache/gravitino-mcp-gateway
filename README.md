@@ -228,7 +228,9 @@ uv run pytest -m "not integration"
 ```
 
 The unit tests use SQLite. To run them on PostgreSQL, name an empty database,
-whose tables they empty and drop:
+whose tables they empty and drop. The user needs the `CREATEDB` privilege, because
+the migration tests also create databases of their own on that server, named
+`gateway_migration_*`, and drop them afterwards:
 
 ```bash
 MCP_GATEWAY_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test \

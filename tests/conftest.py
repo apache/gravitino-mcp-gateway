@@ -18,7 +18,8 @@
 """
 Shared pytest fixtures for MCP Gateway test suite.
 Uses an in-memory SQLite database so tests are fully isolated, or the empty
-PostgreSQL database that MCP_GATEWAY_TEST_DATABASE_URL names.
+PostgreSQL database that MCP_GATEWAY_TEST_DATABASE_URL names. The migration tests
+create databases next to it, so its user needs CREATEDB.
 """
 
 import asyncio

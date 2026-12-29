@@ -18,6 +18,7 @@
 """Manage the database schema without starting the gateway server."""
 
 import logging
+import re
 import sys
 import threading
 import time
@@ -31,7 +32,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy import Index, Text, inspect, text
+from sqlalchemy import JSON, Index, Table, Text, inspect, text
 from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.reflection import Inspector
@@ -57,6 +58,11 @@ _FIX_DIFFERENCES = (
     "the right database, then run the migration again."
 )
 _PROCESS_LOCK = threading.Lock()
+# What can hold the word CHECK in SQLite's DDL without being a constraint.
+_SQLITE_QUOTED = re.compile(
+    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^]]*\]|--[^\n]*|/\*.*?\*/""",
+    re.DOTALL,
+)
 
 
 class MigrationError(RuntimeError):
@@ -158,6 +164,94 @@ def _check_table_options(inspector: Inspector) -> None:
     )
 
 
+def _has_check_constraint(connection: Connection, table: Table) -> bool:
+    """Whether a table has a CHECK constraint, of which 0.1.0 created none."""
+    if connection.dialect.name == "sqlite":
+        # SQLAlchemy finds them with a pattern that depends on how the DDL is laid out.
+        ddl = connection.execute(
+            text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+            {"name": table.name},
+        ).scalar_one()
+        return bool(re.search(r"\bCHECK\s*\(", _SQLITE_QUOTED.sub("x", ddl), re.I))
+    # MariaDB adds one to each JSON column by itself.
+    own = {
+        f"json_valid({column.name})"
+        for column in table.columns
+        if isinstance(column.type, JSON)
+    }
+    return any(
+        check["sqltext"].replace("`", "") not in own
+        for check in inspect(connection).get_check_constraints(table.name)
+    )
+
+
+def _unique_expression_indexes(connection: Connection, table: Table) -> list[str]:
+    """Name the unique indexes on expressions that SQLAlchemy leaves out."""
+    dialect = connection.dialect.name
+    if dialect == "sqlite":
+        indexes = connection.exec_driver_sql(f"PRAGMA index_list({table.name})")
+        unique = [index.name for index in indexes if index.unique]
+        parts = text("SELECT 1 FROM pragma_index_xinfo(:name) WHERE cid = -2")
+        return [n for n in unique if connection.execute(parts, {"name": n}).first()]
+    if dialect in _MYSQL_DIALECTS:
+        rows = connection.exec_driver_sql(f"SHOW INDEX FROM {table.name}").mappings()
+        return sorted(
+            {
+                row["Key_name"]
+                for row in rows
+                if not int(row["Non_unique"]) and row["Column_name"] is None
+            }
+        )
+    # Alembic compares PostgreSQL's.
+    return []
+
+
+def _generates_ids(connection: Connection, table: Table) -> bool:
+    """Whether the database numbers new rows, in a table where 0.1.0 relies on it."""
+    column = table.autoincrement_column
+    if column is None:
+        return True
+    if connection.dialect.name == "sqlite":
+        # Only a primary key that is the rowid does, and it has no index of its own.
+        indexes = connection.exec_driver_sql(f"PRAGMA index_list({table.name})")
+        return all(index.origin != "pk" for index in indexes)
+    actual = next(
+        c
+        for c in inspect(connection).get_columns(table.name)
+        if c["name"] == column.name
+    )
+    return actual.get("autoincrement") is True or "identity" in actual
+
+
+def _check_what_alembic_skips(connection: Connection) -> None:
+    """Reject differences outside Alembic's comparison that would refuse new rows."""
+    problems = []
+    inspector = inspect(connection)
+    for name, table in v010_baseline.metadata.tables.items():
+        actual = inspector.get_pk_constraint(name)["constrained_columns"]
+        expected = list(table.primary_key.columns.keys())
+        if actual != expected:
+            problems.append(
+                f"the primary key of {name} is ({', '.join(actual)}), not "
+                f"({', '.join(expected)})"
+            )
+        elif not _generates_ids(connection, table):
+            problems.append(
+                f"the primary key of {name} does not number new rows by itself"
+            )
+        if _has_check_constraint(connection, table):
+            problems.append(f"{name} has a CHECK constraint")
+        problems += [
+            f"{name} has a unique index on an expression, {index}"
+            for index in _unique_expression_indexes(connection, table)
+        ]
+    if problems:
+        raise MigrationError(
+            f"Unversioned gateway database differs from 0.1.0: {'; '.join(problems)}. "
+            f"{_FIX_DIFFERENCES}"
+        )
+
+
 def _check_legacy_schema(connection: Connection) -> bool:
     """Return whether there is a complete, unversioned 0.1.0 gateway schema."""
     inspector = inspect(connection)
@@ -203,15 +297,7 @@ def _check_legacy_schema(connection: Connection) -> bool:
             f"{_FIX_DIFFERENCES}"
         )
 
-    # Alembic autogenerate does not compare primary keys either.
-    for name, table in v010_baseline.metadata.tables.items():
-        primary_key = inspector.get_pk_constraint(name)["constrained_columns"]
-        if primary_key != list(table.primary_key.columns.keys()):
-            raise MigrationError(
-                f"Unversioned gateway database differs from 0.1.0. The primary key of "
-                f"{name} is ({', '.join(primary_key)}), not "
-                f"({', '.join(table.primary_key.columns.keys())}). {_FIX_DIFFERENCES}"
-            )
+    _check_what_alembic_skips(connection)
     _check_table_options(inspector)
     return True
 

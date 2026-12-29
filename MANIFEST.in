@@ -18,4 +18,5 @@
 # The sdist carries the tests, and the files they read, so that they run from it.
 recursive-include tests *.py
 recursive-include tests/fixtures *.sql
+include pylintrc
 include uv.lock LICENSE.bin

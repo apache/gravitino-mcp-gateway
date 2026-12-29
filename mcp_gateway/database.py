@@ -21,13 +21,15 @@ Database configuration and session management
 
 import json
 import socket
+import sqlite3
 import ssl
 from typing import Any, Optional
+from uuid import uuid4
 
 from sqlalchemy import URL, Engine, create_engine, event, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 from .config import settings
 from .json_safe import json_safe, text_safe
@@ -145,6 +147,30 @@ def _handle_pg8000_error(context) -> Optional[Exception]:
     return None
 
 
+def _create_memory_engine(url: URL, options: dict[str, Any]) -> Engine:
+    """An engine for a SQLite database in memory, which its connections share.
+
+    An unnamed one belongs to a single connection, so that sessions in different
+    threads would each have an empty database, or share one transaction.
+    """
+    # Connections to a "memdb" database wait for each other's locks, as they do for a
+    # file. SQLite before 3.36 can't share one, and its shared cache fails at once.
+    shared = (
+        {"vfs": "memdb"}
+        if sqlite3.sqlite_version_info >= (3, 36)
+        else {"mode": "memory", "cache": "shared"}
+    )
+    url = url.set(database=f"file:/gateway-{uuid4().hex}").update_query_dict(
+        {**shared, "uri": "true"}
+    )
+    database = create_engine(url, poolclass=QueuePool, **options)
+    # The database lasts until its last connection closes, and the pool may close its own.
+    arguments, keywords = database.dialect.create_connect_args(database.url)
+    keeper = sqlite3.connect(*arguments, **{**keywords, "check_same_thread": False})
+    event.listen(database, "engine_disposed", lambda _engine: keeper.close())
+    return database
+
+
 def create_database_engine(database_url: str) -> Engine:
     """An engine for a DATABASE_URL, with the pool and TLS settings it needs."""
     url = make_url(database_url)
@@ -152,10 +178,10 @@ def create_database_engine(database_url: str) -> Engine:
     # SQLAlchemy's query logging stays off.
     options = {"pool_pre_ping": True, "echo": False, "json_serializer": _to_json}
     if backend == "sqlite":
-        # In-memory SQLite must share a connection with the startup worker thread.
+        options["connect_args"] = {"check_same_thread": False}
         if url.database in (None, "", ":memory:"):
-            options["poolclass"] = StaticPool
-        return create_engine(url, connect_args={"check_same_thread": False}, **options)
+            return _create_memory_engine(url, options)
+        return create_engine(url, **options)
 
     options.update(
         {

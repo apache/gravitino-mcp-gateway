@@ -43,6 +43,18 @@ def _skip_empty_revision(
         config.print_stdout("No schema changes detected.")
 
 
+def _is_gateways(name: str | None, kind: str, _parents: dict) -> bool:
+    """Leave out other applications' tables, which can share the database.
+
+    A table whose model was removed looks like one of them, so the command names it:
+    alembic -x remove-table=NAME revision --autogenerate
+    """
+    if kind != "table":
+        return True
+    removed = context.get_x_argument()
+    return name in models.Base.metadata.tables or f"remove-table={name}" in removed
+
+
 def _run(connection: Connection) -> None:
     sqlite = connection.dialect.name == "sqlite"
     in_transaction = connection.in_transaction()
@@ -50,6 +62,7 @@ def _run(connection: Connection) -> None:
         connection=connection,
         target_metadata=models.Base.metadata,
         version_table=VERSION_TABLE,
+        include_name=_is_gateways,
         compare_type=True,
         compare_server_default=True,
         process_revision_directives=_skip_empty_revision,
