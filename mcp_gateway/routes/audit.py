@@ -166,29 +166,36 @@ def _forwarded_logs(query: SqlQuery) -> SqlQuery:
 
 def _utc_naive(value: datetime) -> datetime:
     """Convert an aware datetime to naive UTC; leave a naive datetime as-is."""
-    if value.tzinfo is not None:
+    if value.tzinfo is None:
+        return value
+    try:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
+    except OverflowError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Timestamp is out of range when converted to UTC",
+        ) from exc
 
 
-def _validate_usage_date_range(
+def _normalize_usage_bounds(
     start_date: Optional[datetime], end_date: Optional[datetime]
-) -> None:
-    """Reject inverted or overlong explicit date ranges on usage reports."""
-    if start_date is None:
-        return
-    start_utc = _utc_naive(start_date)
-    end_utc = _utc_naive(end_date) if end_date is not None else datetime.utcnow()
-    if end_date is not None and end_utc < start_utc:
-        raise HTTPException(
-            status_code=400,
-            detail="end_date must not be earlier than start_date",
-        )
-    if end_utc - start_utc > timedelta(days=MAX_DAYS):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Date range must not exceed {MAX_DAYS} days",
-        )
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Normalize explicit usage date bounds to naive UTC and validate their span."""
+    start_utc = _utc_naive(start_date) if start_date is not None else None
+    end_utc = _utc_naive(end_date) if end_date is not None else None
+    if start_utc is not None:
+        effective_end = end_utc if end_utc is not None else datetime.utcnow()
+        if end_utc is not None and end_utc < start_utc:
+            raise HTTPException(
+                status_code=400,
+                detail="end_date must not be earlier than start_date",
+            )
+        if effective_end - start_utc > timedelta(days=MAX_DAYS):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Date range must not exceed {MAX_DAYS} days",
+            )
+    return start_utc, end_utc
 
 
 def _filtered_logs(
@@ -547,10 +554,12 @@ def get_usage_report(  # pylint: disable=too-many-locals
     period, the databases the gateway supports having no percentile function in
     common, and percentile_sample says how many calls they cover.
     """
-    _validate_usage_date_range(start_date, end_date)
+    start_utc, end_utc = _normalize_usage_bounds(start_date, end_date)
     pinned_user_id = _pinned_user_id(current_user)
-    period_start = start_date or _period_start(
-        days, hours, minutes, default_days=DEFAULT_PERIOD_DAYS
+    period_start = (
+        start_utc
+        if start_utc is not None
+        else _period_start(days, hours, minutes, default_days=DEFAULT_PERIOD_DAYS)
     )
     logs = _forwarded_logs(
         _filtered_logs(
@@ -559,7 +568,7 @@ def get_usage_report(  # pylint: disable=too-many-locals
             service=service,
             tool_name=tool_name,
             start_date=period_start,
-            end_date=end_date,
+            end_date=end_utc,
         )
     )
     column = USAGE_GROUP_COLUMNS[group_by]
@@ -616,8 +625,8 @@ def get_usage_report(  # pylint: disable=too-many-locals
 
     return {
         "period": _period_label(
-            start_date,
-            end_date,
+            start_utc,
+            end_utc,
             days,
             hours,
             minutes,

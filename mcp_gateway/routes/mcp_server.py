@@ -45,6 +45,7 @@ from ..audit import (
     ADMIN_AUDIT_METHOD,
     CANCELLED,
     AuditLogger,
+    is_reserved_audit_method,
     log_refusal,
     tool_call_failure,
 )
@@ -114,12 +115,14 @@ def _invalid_request(body: Any) -> Optional[str]:
     """
     if not isinstance(body, dict):
         return "the body must be one JSON-RPC message"
-    method = body.get("method")
-    if method is not None:
+    if "method" in body:
+        method = body["method"]
         if not isinstance(method, str):
             return "method must be a string"
-        if method.strip().lower() == ADMIN_AUDIT_METHOD:
+        if is_reserved_audit_method(method):
             return f"method '{ADMIN_AUDIT_METHOD}' is reserved"
+    else:
+        method = None
     params = body.get("params", {})
     if not isinstance(params, dict):
         return "params must be an object"

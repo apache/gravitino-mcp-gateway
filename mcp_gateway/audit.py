@@ -93,6 +93,15 @@ def _fit(column: str, value: Any) -> Optional[str]:
     return str(value)[:length]
 
 
+def is_reserved_audit_method(method: str) -> bool:
+    """Whether ``method`` matches ADMIN_AUDIT_METHOD before or after column truncation."""
+    fitted = _fit("method", method) or ""
+    return ADMIN_AUDIT_METHOD in (
+        method.strip().lower(),
+        fitted.strip().lower(),
+    )
+
+
 def _redacted(value: Any, depth: int = 0) -> Any:
     """Redact secret-looking keys and truncate overly deep argument subtrees."""
     if depth >= _MAX_REDACTION_DEPTH and isinstance(value, (dict, list)):

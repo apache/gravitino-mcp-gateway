@@ -87,10 +87,12 @@ def test_only_a_body_declared_and_written_as_json_is_read(
     [
         [_jsonrpc("tools/list")],
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": None},
+        {"jsonrpc": "2.0", "id": 1, "method": None},
         {"jsonrpc": "2.0", "id": 1, "method": 7},
         {"jsonrpc": "2.0", "id": 1, "method": "admin"},
         {"jsonrpc": "2.0", "id": 1, "method": "ADMIN"},
         {"jsonrpc": "2.0", "id": 1, "method": " admin "},
+        {"jsonrpc": "2.0", "id": 1, "method": "admin" + " " * 45 + "X"},
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": 7}},
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
     ],
