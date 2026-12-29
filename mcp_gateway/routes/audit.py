@@ -350,9 +350,13 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
     total_calls = sum(calls_by_status.values())
     successful_calls = calls_by_status.get("success", 0)
     success_rate = (successful_calls / total_calls * 100) if total_calls > 0 else 0
-    # Refused calls never reach a server, so they have no response time.
+    # Refused calls and admins' changes never reach a server, so they have no response time.
     avg_duration = (
-        logs.filter(AuditLog.duration_ms.isnot(None), AuditLog.status != "unauthorized")
+        logs.filter(
+            AuditLog.duration_ms.isnot(None),
+            AuditLog.status != "unauthorized",
+            AuditLog.method != "admin",
+        )
         .with_entities(func.avg(AuditLog.duration_ms))
         .scalar()
         or 0
