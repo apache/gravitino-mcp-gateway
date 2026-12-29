@@ -236,6 +236,9 @@ def test_failed_sqlite_revision_leaves_no_partial_changes(tmp_path, monkeypatch)
     try:
         migrate.ensure_schema(engine, auto=True)
         tables = set(inspect(engine).get_table_names())
+        recorded = text(f"SELECT version_num FROM {VERSION_TABLE}")
+        with engine.connect() as connection:
+            revision = connection.execute(recorded).scalar_one()
         # pysqlite would commit DDL that comes before any DML at once.
         _add_test_revision(
             monkeypatch,
@@ -251,12 +254,7 @@ def test_failed_sqlite_revision_leaves_no_partial_changes(tmp_path, monkeypatch)
         assert set(inspector.get_table_names()) == tables
         assert "test_label" not in {c["name"] for c in inspector.get_columns("users")}
         with engine.connect() as connection:
-            assert (
-                connection.execute(
-                    text(f"SELECT version_num FROM {VERSION_TABLE}")
-                ).scalar_one()
-                == "gateway_0_1_0"
-            )
+            assert connection.execute(recorded).scalar_one() == revision
     finally:
         engine.dispose()
 
