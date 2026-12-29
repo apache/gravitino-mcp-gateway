@@ -341,7 +341,13 @@ next call.
 - every call to a server that it refuses for want of access, as `unauthorized`;
 - every tool call whose client left before it finished, as `cancelled`, since it may still have
   run;
-- every change an admin makes to a server or a service account.
+- every change an admin makes to a server or a service account;
+- every access request an admin approves or denies, and every permission an admin revokes, as
+  `approve_access`, `deny_access` and `revoke_access`, with the person and, for an approval, when the
+  access ends.
+
+Deleting a server or a service account, or making an open server require approval, also takes access
+away. Only that change is recorded, without a `revoke_access` for each person.
 
 Calls without a valid token, and calls to servers that don't exist for the caller, are not
 recorded. Nor are reads of a server's tools through `GET /api/v1/catalog/mcps/<server ID>/tools`

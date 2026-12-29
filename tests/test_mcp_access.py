@@ -27,7 +27,13 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from mcp_gateway.models import MCPAccessRequest, MCPCatalog, MCPUserPermission, User
+from mcp_gateway.models import (
+    AuditLog,
+    MCPAccessRequest,
+    MCPCatalog,
+    MCPUserPermission,
+    User,
+)
 from mcp_gateway.routes import mcp_access
 
 REQUEST = "/api/v1/mcp-access/request"
@@ -399,6 +405,119 @@ def test_revoking_a_permission_deletes_it_once(
 
     assert (first.status_code, again.status_code) == (200, 404)
     assert db_session.query(MCPUserPermission).count() == 0
+
+
+def _admin_changes(db):
+    rows = db.query(AuditLog).filter_by(method="admin").order_by(AuditLog.id)
+    return [(r.username, r.service, r.tool_name, r.request_params) for r in rows]
+
+
+@pytest.mark.parametrize("days", [None, 7], ids=["for-good", "for-a-while"])
+def test_an_approval_is_audited_with_when_the_access_ends(
+    client, db_session, regular_user, admin_user, as_user, days
+):
+    row = _request_row(db_session, regular_user, _mcp(db_session))
+    as_user(admin_user)
+
+    client.post(
+        f"{REVIEW}/{row.id}", json={"status": "approved", "expires_in_days": days}
+    )
+
+    expires_at = db_session.query(MCPUserPermission).one().expires_at
+    assert (expires_at is None) == (days is None)
+    # MySQL would drop them, and the audit log would name another time.
+    assert expires_at is None or expires_at.microsecond == 0
+    assert _admin_changes(db_session) == [
+        (
+            admin_user.username,
+            "gated",
+            "approve_access",
+            {
+                "user_id": regular_user.id,
+                "username": regular_user.username,
+                "expires_at": expires_at.isoformat() if expires_at else None,
+            },
+        )
+    ]
+
+
+def test_a_denial_is_audited_with_the_reason(
+    client, db_session, regular_user, admin_user, as_user
+):
+    row = _request_row(db_session, regular_user, _mcp(db_session))
+    as_user(admin_user)
+
+    client.post(
+        f"{REVIEW}/{row.id}", json={"status": "denied", "admin_notes": "not needed"}
+    )
+
+    assert _admin_changes(db_session) == [
+        (
+            admin_user.username,
+            "gated",
+            "deny_access",
+            {
+                "user_id": regular_user.id,
+                "username": regular_user.username,
+                "admin_notes": "not needed",
+            },
+        )
+    ]
+
+
+def test_a_long_note_is_cut_in_the_audit_log_only(
+    client, db_session, regular_user, admin_user, as_user
+):
+    row = _request_row(db_session, regular_user, _mcp(db_session))
+    note = "n" * 10_000
+    as_user(admin_user)
+
+    client.post(
+        f"{REVIEW}/{row.id}",
+        json={"status": "approved", "expires_in_days": 7, "admin_notes": note},
+    )
+
+    [(_, _, _, changes)] = _admin_changes(db_session)
+    expires_at = db_session.query(MCPUserPermission).one().expires_at
+    assert changes == {
+        "user_id": regular_user.id,
+        "username": regular_user.username,
+        "expires_at": expires_at.isoformat(),
+        "admin_notes": "n" * 1_000 + "...",
+    }
+    db_session.refresh(row)
+    assert row.admin_notes == note
+
+
+def test_taking_access_away_is_audited_once(
+    client, db_session, regular_user, admin_user, as_user
+):
+    perm = _permission(db_session, regular_user, _mcp(db_session))
+    as_user(admin_user)
+
+    client.delete(f"{PERMISSIONS}/{perm.id}")
+    client.delete(f"{PERMISSIONS}/{perm.id}")
+
+    assert _admin_changes(db_session) == [
+        (
+            admin_user.username,
+            "gated",
+            "revoke_access",
+            {"user_id": regular_user.id, "username": regular_user.username},
+        )
+    ]
+
+
+def test_a_review_that_does_not_apply_is_not_audited(
+    client, db_session, regular_user, admin_user, as_user, monkeypatch
+):
+    row = _request_row(db_session, regular_user, _mcp(db_session))
+    monkeypatch.setattr(mcp_access, "_claim_for_review", lambda *args: False)
+    as_user(admin_user)
+
+    client.post(f"{REVIEW}/{row.id}", json={"status": "approved"})
+
+    assert _admin_changes(db_session) == []
 
 
 async def test_a_background_notification_is_held_until_it_finishes():
