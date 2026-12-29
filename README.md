@@ -129,13 +129,13 @@ production refuses it.
 The gateway uses SQLite (`./mcp_gateway.db`) unless `DATABASE_URL` points
 elsewhere, for example `mysql+pymysql://user:password@host:3306/mcp_gateway` or
 `postgresql://user:password@host:5432/mcp_gateway`.
-The gateway manages its schema with Alembic. For single-process development,
-startup applies pending migrations by default. In production, run
-`python -m mcp_gateway.migrate` with the gateway's configuration before starting
-it. On a shared database, run the command once before rolling out replicas in
-`DATABASE_MIGRATION_MODE=verify`. Follow the
-[database setup and upgrade steps](https://github.com/apache/gravitino-mcp-gateway/blob/main/docs/gravitino-mcp-gateway.md#database-setup-and-upgrades)
-when upgrading an existing 0.1.0 database.
+The gateway manages its schema with Alembic. Outside production, it creates and
+upgrades the tables at startup. In production, it only checks them: run
+`python -m mcp_gateway.migrate` once, with the gateway's configuration, before
+starting a new deployment. To upgrade an existing one, stop every gateway process,
+back up the database, run the command once from the new release, and then start the
+new release. Going back to the previous release needs that backup. See
+[database setup and upgrades](https://github.com/apache/gravitino-mcp-gateway/blob/main/docs/gravitino-mcp-gateway.md#database-setup-and-upgrades).
 
 The token encryption key can also come from a file (`TOKEN_ENCRYPTION_KEY_FILE`)
 or from a secret store: `SECRET_STORAGE_BACKEND` is `local` (`./.secrets.json`,
@@ -246,7 +246,14 @@ npm exec --yes --ignore-scripts --package=@modelcontextprotocol/inspector@2.20.0
 ```
 
 Follow the [migration authoring guide](https://github.com/apache/gravitino-mcp-gateway/tree/main/mcp_gateway/migrations)
-when changing the database models. CI checks for schema drift on SQLite and MySQL.
+when changing the database models. CI checks that the models and the migrations
+agree on SQLite, PostgreSQL, MySQL and MariaDB. The migration tests that need MySQL
+or MariaDB create databases of their own on the server that a URL names:
+
+```bash
+MCP_GATEWAY_MIGRATION_MYSQL_URL=mysql+pymysql://root:password@localhost:3306/ \
+  uv run pytest -m integration tests/test_migrations.py
+```
 
 Check the formatting and run pylint with:
 

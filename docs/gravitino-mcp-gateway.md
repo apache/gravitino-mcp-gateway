@@ -115,7 +115,7 @@ The main settings are:
 | `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. With `TOKEN_EXCHANGE_STYLE=entra_obo`, the default scope is `{audience}/.default` (no forced `api://` prefix). Set the catalog `oauth_scopes` or an `api://…` audience when Entra must issue that claim shape. |
 | `CORS_ALLOWED_ORIGINS` | Origins that may call the gateway's API from a browser. Comma-separated. |
 | `DATABASE_URL` | The database. MySQL and PostgreSQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
-| `DATABASE_MIGRATION_MODE` | `verify` requires the installed release's schema revision before startup and is the default in production. `auto` applies pending migrations at startup and is the default outside production. On MySQL, replicas starting together take a database lock so only one migrates; SQLite serves one process, so with several Uvicorn workers use the migration job and `verify`. |
+| `DATABASE_MIGRATION_MODE` | `verify` requires the installed release's schema revision before startup and is the default in production. `auto` applies pending migrations at startup and is the default outside production. In `auto` mode, replicas that start together take a lock in MySQL, MariaDB or PostgreSQL, so only one migrates. SQLite serves one gateway process. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
 | `MCP_TOOL_FILTERS` | The tools each MCP server exposes. See [Tool filters](#tool-filters). |
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
@@ -234,23 +234,33 @@ in which case the gateway names the person by their email.
 
 ## Database setup and upgrades
 
-For a new deployment, point `DATABASE_URL` at an empty MySQL database or a persistent SQLite
-file. MySQL's database must already exist. Run the migration command from the release you will
-deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
+For a new deployment, point `DATABASE_URL` at an empty MySQL, MariaDB or PostgreSQL database, which
+must already exist, or at a persistent SQLite file. Run the migration command from the release you
+will deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
 
 Follow these steps to upgrade an existing 0.1.0 or later deployment.
 
-1. Stop all gateway processes that use the database. Back up the SQLite file or take a
-   MySQL backup and verify that it can be restored. Keep the existing token encryption key so
-   the new release can read stored tokens.
+1. Stop **all** gateway processes that use the database. Don't upgrade replica by replica: a
+   replica of the previous release may not work with the new schema, and refuses to start if it
+   doesn't know the database's revision. Back up the database, or the SQLite file, and verify
+   that the backup can be restored. Keep the existing token encryption key so the new release can
+   read stored tokens.
 2. Run **one** migration job from the target release with schema modification privileges. Use the
    same database and configuration as the gateway, including the same SQLite file or volume.
-   The command records a matching unversioned 0.1.0 schema in `alembic_version`, preserves its
-   rows, and then applies any newer revisions. A partial or changed 0.1.0 schema stops the
-   migration for investigation.
+   The command records a matching 0.1.0 schema in the table `mcp_gateway_alembic_version`,
+   preserves its rows, and then applies any newer revisions. It keeps indexes that you added,
+   with a warning, unless they are unique. If the schema differs from 0.1.0 in another way, the
+   command changes nothing and lists the differences: fix those, then run it again.
 3. After the command succeeds, start the target release with `DATABASE_MIGRATION_MODE=verify`
-   and check `/health`. For deployments with multiple replicas or workers, run the migration as
-   a single pre-rollout job and use `verify` for every gateway process.
+   and check `/health`. With several replicas or workers, use `verify` for every gateway process.
+
+To go back to the previous release, stop all gateway processes and restore the backup from step 1.
+The previous release can't undo the migration, and refuses to start on a newer revision that it
+doesn't know. Version 0.1.0 doesn't check the revision, but needs the backup too. What the gateway
+stored after the upgrade is lost.
+
+On PostgreSQL, the migration holds a session lock, so connect it to the server directly, not through
+a pooler that shares sessions between transactions.
 
 With a PyPI install, activate the environment for the target release. Use the same `.env` file
 or exported variables as the gateway. If the SQLite path is relative, use the gateway's working
@@ -275,10 +285,10 @@ docker run --rm --env-file gateway.env \
   apache/gravitino-mcp-gateway:latest -m mcp_gateway.migrate
 ```
 
-If a migration fails, keep the gateway stopped and inspect the error. On SQLite, the failed
-migration is rolled back and the database is left as it was. MySQL commits each schema change as
-it runs, so a failed migration can leave the database partially changed: restore the verified
-backup before retrying or restarting the previous release.
+If a migration fails, keep the gateway stopped and inspect the error. On SQLite and PostgreSQL, the
+failed migration is rolled back and the database is left as it was. MySQL and MariaDB commit each
+schema change as it runs, so a failed migration can leave the database partially changed: restore the
+verified backup before retrying or restarting the previous release.
 
 ## Register MCP servers
 

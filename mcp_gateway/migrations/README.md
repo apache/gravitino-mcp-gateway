@@ -20,9 +20,10 @@
 # Database migrations
 
 Alembic configuration and the revision template live here. The `versions/`
-directory contains one revision chain for SQLite and MySQL. The first revision
-captures the schema from the 0.1.0 release. Add a new revision when changing a
-shipped schema.
+directory contains one revision chain for SQLite, MySQL, MariaDB and PostgreSQL.
+The first revision captures the schema from the 0.1.0 release. Add a new revision
+when changing a shipped schema. The table `mcp_gateway_alembic_version` records a
+database's revision.
 
 ## Author a revision
 
@@ -37,9 +38,18 @@ uv run alembic -c mcp_gateway/migrations/alembic.ini revision --autogenerate -m 
 
 Alembic names new files with a timestamp, revision ID, and description.
 Autogeneration skips writing a file if the models match the schema. Review each
-candidate for data preservation and compatibility with SQLite and MySQL.
+candidate for data preservation and compatibility with every supported database.
 For changes that need backfills or special handling, edit the generated
 `upgrade()` and `downgrade()` functions before testing.
+
+Then format the file, which Alembic doesn't do, and remove any import it doesn't
+use. CI checks revisions with black, isort and pylint, like the rest of the code.
+
+```sh
+uvx black==26.5.1 mcp_gateway/migrations
+uvx isort==9.0.0 mcp_gateway/migrations
+uv run pylint mcp_gateway/migrations
+```
 
 Apply the new revision to the disposable database and confirm the models match.
 
