@@ -123,7 +123,8 @@ full before the result is returned to the client. One larger than
 
 ### Audit and metrics
 
-Every request the gateway passes on is written to `audit_logs` with the caller,
+Every request the gateway passes on, other than a read of a server's tools for a
+UI, is written to `audit_logs` with the caller,
 server, tool, arguments, status and duration, and with `AUDIT_LOG_RESPONSES`
 the response; calls refused for want of access are written as `unauthorized`,
 admins' changes to servers and service accounts as `admin`, and tool calls whose

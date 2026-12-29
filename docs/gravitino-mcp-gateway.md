@@ -467,8 +467,9 @@ A UI that shows what a server offers reads its tools with `GET /api/v1/catalog/m
 which answers `{"tools": [...]}`. The same access rules, sign-in and tool filter apply as for a
 client, but reading the tools this way is not a use of the server: it is not in the audit log or the
 usage figures, and looking at an open server grants no access. Without access the answer is 403; for a
-server the caller must connect to first it is 409, and when the gateway can't sign in to the server
-as configured it is 502.
+server the caller must connect to first it is 409, and when the gateway can't sign in to the server,
+as configured or with single sign-on, it is 502. A page of the list that is not valid, or a list
+larger than `MAX_RESPONSE_BYTES` in all, also answers 502 rather than with the tools read so far.
 
 ### Clients that sign in themselves
 

@@ -27,7 +27,10 @@ import os
 import secrets
 import shutil
 import tempfile
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -353,3 +356,60 @@ def fixture_user_with_mcp_permission(db_session, regular_user, mcp_entry) -> Use
     db_session.add(perm)
     db_session.commit()
     return regular_user
+
+
+# ---------------------------------------------------------------------------
+# Calls to an MCP server
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(name="upstream")
+def fixture_upstream(monkeypatch):
+    """Stand in for the MCP server, which answers every POST with ``reply``.
+
+    ``reply`` is a response, or an exception to raise or a function to call instead.
+    """
+    # pylint: disable=import-outside-toplevel
+    from mcp_gateway.routes import mcp_server
+    from tests.mcp_utils import mcp_result
+
+    def _install(reply=None):
+        reply = mcp_result({"tools": []}) if reply is None else reply
+        backend = MagicMock()
+        if isinstance(reply, httpx.Response):
+            backend.post = AsyncMock(return_value=reply)
+        else:
+            backend.post = AsyncMock(side_effect=reply)
+
+        # The gateway streams replies; tests read the calls from ``post``.
+        @asynccontextmanager
+        async def _stream(_method, url, **kwargs):
+            yield await backend.post(url, **kwargs)
+
+        backend.stream = _stream
+        monkeypatch.setattr(mcp_server, "_get_mcp_http_client", lambda: backend)
+        return backend
+
+    return _install
+
+
+@pytest.fixture(name="_connected")
+def fixture_connected(monkeypatch):
+    """The caller has a token for the server, so OAuth servers can be called."""
+    from mcp_gateway.routes import mcp_server  # pylint: disable=import-outside-toplevel
+
+    tokens = MagicMock()
+    tokens.get_token = AsyncMock(return_value="backend-token")
+    monkeypatch.setattr(mcp_server, "TokenManager", lambda db: tokens)
+
+
+@pytest.fixture(name="person")
+def fixture_person(as_user, regular_user, _connected):
+    """A person signed in to the gateway and connected to the server."""
+    return as_user(regular_user)
+
+
+@pytest.fixture(name="list_tools_only")
+def fixture_list_tools_only(monkeypatch):
+    """The server's tool filter lets through only tools named list_..."""
+    monkeypatch.setitem(settings.MCP_TOOL_FILTERS, "trino", ["list_"])

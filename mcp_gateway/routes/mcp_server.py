@@ -45,6 +45,7 @@ from ..audit import CANCELLED, AuditLogger, log_refusal, tool_call_failure
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..gateway_keys import mint_gateway_jwt
+from ..json_safe import text_safe
 from ..metrics import metric_method, record_response_refused
 from ..models import MCPCatalog, MCPUserPermission, ServiceAccountCredentials, User
 from ..oauth.mcp_service_auth import (
@@ -398,6 +399,7 @@ class _Refusal(Exception):
         status_code: int = 200,
         *,
         needs_connection: bool = False,
+        view_message: Optional[str] = None,
     ):
         super().__init__(message)
         self.code = code
@@ -405,6 +407,8 @@ class _Refusal(Exception):
         self.status_code = status_code
         # The caller must connect to the server before using it.
         self.needs_connection = needs_connection
+        # What a read of the server's tools for a UI says instead of ``message``.
+        self.view_message = view_message or message
 
 
 def _check_access(db: Session, user: User, mcp: MCPCatalog) -> None:
@@ -484,6 +488,13 @@ def _grant_open_access(
     return permission
 
 
+def _single_sign_on_failed(service: str) -> str:
+    return (
+        f"The gateway could not sign in to {service} with single sign-on. "
+        "Contact your admin."
+    )
+
+
 async def _upstream_auth_headers(
     db: Session, request: Request, user: User, mcp: MCPCatalog
 ) -> dict:
@@ -536,11 +547,21 @@ async def _upstream_auth_headers(
         user.id, service, bearer_token=getattr(request.state, "bearer_token", None)
     )
     if not token:
+        # Only a person can connect, and only to a server with its own sign-in.
+        view_message = None
+        if user.is_service_account:
+            view_message = (
+                f"{service} has no sign-in configured for service accounts. "
+                "Contact your admin."
+            )
+        elif mcp.auto_sso_enabled:
+            view_message = _single_sign_on_failed(service)
         raise _Refusal(
             -32000,
             f"Not connected to {service}. Please connect first using: "
             f"gravitino-mcp connect {service}",
-            needs_connection=True,
+            needs_connection=view_message is None,
+            view_message=view_message,
         )
     return {"Authorization": f"Bearer {token}"}
 
@@ -651,6 +672,8 @@ async def _call_upstream(
 ) -> dict:
     """Send one JSON-RPC request to the server and return its reply.
 
+    When the server forgot the session in ``auth_headers``, the request is sent
+    again in a new one, which replaces it there for the requests that follow.
     Raises httpx errors when the server can't be reached or answers with an
     HTTP error, and ValueError when its reply isn't a JSON-RPC message.
     """
@@ -669,6 +692,12 @@ async def _call_upstream(
         user.id,
         service,
     )
+    # The session that answered. Another request may have cached a newer one since.
+    answered_in = backend_response.request.headers.get("Mcp-Session-Id")
+    if answered_in:
+        auth_headers["Mcp-Session-Id"] = answered_in
+    else:
+        auth_headers.pop("Mcp-Session-Id", None)
     backend_response.raise_for_status()
 
     # The reply may be JSON or an SSE stream. An empty reply gets the
@@ -700,8 +729,14 @@ class _ToolsReadFailed(Exception):
 async def _read_all_tools(
     request: Request, user: User, mcp: MCPCatalog, auth_headers: dict
 ) -> list:
-    """Every page of the tools the server offers ``user``, after its tool filter."""
+    """Every page of the tools the server offers ``user``, after its tool filter.
+
+    Raises ValueError for a page that isn't a tools list, or that can't be passed
+    on as JSON, so that a part of the tools is never taken for all of them. The
+    pages together are held to MAX_RESPONSE_BYTES, as one reply is.
+    """
     tools: list = []
+    size = 0
     cursor = None
     seen = set()
     for page in range(1, MAX_TOOL_PAGES + 1):
@@ -713,31 +748,37 @@ async def _read_all_tools(
         }
         reply = await _call_upstream(request, user, mcp, body, auth_headers)
         if "error" in reply:
-            raise _ToolsReadFailed(tool_call_failure(reply))
+            raise _ToolsReadFailed(text_safe(tool_call_failure(reply)))
         result = reply.get("result")
         page_tools = result.get("tools") if isinstance(result, dict) else None
         if not isinstance(page_tools, list):
-            break
+            raise ValueError("A tools/list result holds no list of tools")
+        # Python reads NaN and lone surrogates, which JSON in UTF-8 can't hold.
+        size += len(
+            json.dumps(page_tools, ensure_ascii=False, allow_nan=False).encode()
+        )
+        if size > settings.MAX_RESPONSE_BYTES:
+            raise ResponseTooLargeError()
         # A page can be empty, or empty after the tool filter, and still have more.
         tools.extend(page_tools)
         cursor = result.get("nextCursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise ValueError("The nextCursor of a tools/list result is not a string")
         if not cursor:
             return tools
         if cursor in seen:
             raise _ToolsReadFailed(f"{mcp.service_id} repeated a tools/list cursor")
         seen.add(cursor)
-    else:
-        raise _ToolsReadFailed(
-            f"{mcp.service_id} listed more than {MAX_TOOL_PAGES} pages of tools"
-        )
-    return tools
+    raise _ToolsReadFailed(
+        f"{mcp.service_id} listed more than {MAX_TOOL_PAGES} pages of tools"
+    )
 
 
 def _view_refusal_status(refusal: _Refusal) -> int:
     """The HTTP status for a refused tools read.
 
     403 when the caller has no access, 409 when they must connect to the server
-    first, and 502 when the gateway can't sign in to it as configured.
+    first, and 502 when the gateway can't sign in to it.
     """
     if refusal.code == -32002:
         return 403
@@ -748,6 +789,9 @@ def _view_refusal_status(refusal: _Refusal) -> int:
 
 def _tools_read_error(service: str, error: Exception) -> JSONResponse:
     """The answer for a tools read that failed on the way to or at the server."""
+    if isinstance(error, ResponseTooLargeError):
+        record_response_refused(service)
+        return JSONResponse({"detail": str(error)}, status_code=502)
     if isinstance(error, _ToolsReadFailed):
         return JSONResponse({"detail": str(error)}, status_code=502)
     if isinstance(error, httpx.TimeoutException):
@@ -785,7 +829,15 @@ async def list_tools_for_viewing(
         auth_headers = await _upstream_auth_headers(db, request, user, mcp)
     except _Refusal as refusal:
         return JSONResponse(
-            {"detail": refusal.message}, status_code=_view_refusal_status(refusal)
+            {"detail": refusal.view_message}, status_code=_view_refusal_status(refusal)
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        if not mcp.auto_sso_enabled:
+            raise
+        # The identity provider answered the exchange with something else than a token.
+        logger.exception("Invalid token exchange reply for %s", service)
+        return JSONResponse(
+            {"detail": _single_sign_on_failed(service)}, status_code=502
         )
     _release(db, mcp, user)
 
@@ -805,7 +857,12 @@ async def list_tools_for_viewing(
 
     try:
         tools = await _read_all_tools(request, user, mcp, auth_headers)
-    except (_ToolsReadFailed, httpx.HTTPError, ValueError) as error:
+    except (
+        _ToolsReadFailed,
+        ResponseTooLargeError,
+        httpx.HTTPError,
+        ValueError,
+    ) as error:
         return _tools_read_error(service, error)
     except Exception:  # pylint: disable=broad-exception-caught
         logger.exception("Tools read error for %s", service)
