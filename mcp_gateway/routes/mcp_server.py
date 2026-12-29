@@ -45,7 +45,7 @@ from ..audit import CANCELLED, AuditLogger, log_refusal, tool_call_failure
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..gateway_keys import mint_gateway_jwt
-from ..metrics import metric_method
+from ..metrics import metric_method, record_response_refused
 from ..models import MCPCatalog, MCPUserPermission, ServiceAccountCredentials, User
 from ..oauth.mcp_service_auth import (
     build_credential_forward_headers,
@@ -60,6 +60,7 @@ from ..oauth_auth import (
 )
 from .mcp_upstream import (
     MCP_PROTOCOL_VERSION,
+    ResponseTooLargeError,
     ensure_upstream_session,
     filter_tools,
     post_to_upstream,
@@ -177,7 +178,9 @@ def _timed_out() -> str:
     return f"Backend MCP timeout after {settings.MCP_TOOL_CALL_TIMEOUT}s"
 
 
-def _tool_call_outcome(backend_task: asyncio.Task, request_id, service: str):
+def _tool_call_outcome(  # pylint: disable=too-many-return-statements
+    backend_task: asyncio.Task, request_id, service: str
+):
     """What a finished upstream tool call sends the client: (message, status, error)."""
 
     def failed(code: int, message: str):
@@ -193,6 +196,9 @@ def _tool_call_outcome(backend_task: asyncio.Task, request_id, service: str):
         }
     except httpx.TimeoutException:
         return failed(-32000, _timed_out())
+    except ResponseTooLargeError as e:
+        record_response_refused(service)
+        return failed(-32000, str(e))
     except httpx.HTTPStatusError as e:
         return failed(-32000, f"Backend MCP error: {e.response.status_code}")
     except ValueError as e:
@@ -704,6 +710,9 @@ async def _forward(  # pylint: disable=too-many-arguments,too-many-return-statem
 
     except httpx.TimeoutException:
         return _rpc_error(request_id, -32000, _timed_out(), 504)
+    except ResponseTooLargeError as e:
+        record_response_refused(service)
+        return _rpc_error(request_id, -32000, str(e), 502)
     except httpx.HTTPStatusError as e:
         return _rpc_error(
             request_id, -32000, f"Backend MCP error: {e.response.status_code}", 502

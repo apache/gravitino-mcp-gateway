@@ -235,6 +235,8 @@ class Settings(BaseSettings):
     MCP_TOOL_CALL_TIMEOUT: int = 1200
     # The largest request body the gateway reads, in bytes.
     MAX_REQUEST_BYTES: int = Field(10 * 1024 * 1024, ge=1024)
+    # The largest reply the gateway reads from an MCP server, in bytes, uncompressed.
+    MAX_RESPONSE_BYTES: int = Field(10 * 1024 * 1024, ge=1024)
 
     # Tool-name prefixes each MCP server may list and call, as JSON keyed by service id;
     # servers not listed expose every tool. Gravitino is read-only unless changed here.
