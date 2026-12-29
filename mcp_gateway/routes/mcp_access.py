@@ -41,6 +41,9 @@ router = APIRouter(prefix="/api/v1/mcp-access", tags=["mcp-access"])
 
 _MAX_PAGE_SIZE = 100
 
+# How much of a note the audit log keeps. A record that is too long loses its other fields.
+_AUDITED_NOTE_LENGTH = 1_000
+
 # Strong references to fire-and-forget tasks to prevent GC before completion
 _background_tasks: set[asyncio.Task] = set()
 
@@ -193,7 +196,10 @@ def _grant_access(
     """
     expires_at = None
     if expires_in_days:
-        expires_at = datetime.utcnow() + timedelta(days=expires_in_days)
+        # MySQL keeps whole seconds. The audit log must name the same time.
+        expires_at = datetime.utcnow().replace(microsecond=0) + timedelta(
+            days=expires_in_days
+        )
     permission = (
         db.query(MCPUserPermission)
         .filter(
@@ -216,6 +222,13 @@ def _grant_access(
     permission.granted_at = datetime.utcnow()
     permission.expires_at = expires_at
     return expires_at
+
+
+def _audited_note(note: str) -> str:
+    """``note``, cut to the length that the audit log keeps."""
+    if len(note) <= _AUDITED_NOTE_LENGTH:
+        return note
+    return note[:_AUDITED_NOTE_LENGTH] + "..."
 
 
 def _refused(detail: str, code: int = status.HTTP_400_BAD_REQUEST) -> HTTPException:
@@ -388,7 +401,7 @@ async def review_access_request(
         expires_at = _grant_access(db, access_request, admin, review.expires_in_days)
         changes["expires_at"] = expires_at.isoformat() if expires_at else None
     if review.admin_notes:
-        changes["admin_notes"] = review.admin_notes
+        changes["admin_notes"] = _audited_note(review.admin_notes)
     record_admin_change(
         db,
         admin,

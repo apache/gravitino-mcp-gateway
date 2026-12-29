@@ -425,6 +425,8 @@ def test_an_approval_is_audited_with_when_the_access_ends(
 
     expires_at = db_session.query(MCPUserPermission).one().expires_at
     assert (expires_at is None) == (days is None)
+    # MySQL would drop them, and the audit log would name another time.
+    assert expires_at is None or expires_at.microsecond == 0
     assert _admin_changes(db_session) == [
         (
             admin_user.username,
@@ -461,6 +463,30 @@ def test_a_denial_is_audited_with_the_reason(
             },
         )
     ]
+
+
+def test_a_long_note_is_cut_in_the_audit_log_only(
+    client, db_session, regular_user, admin_user, as_user
+):
+    row = _request_row(db_session, regular_user, _mcp(db_session))
+    note = "n" * 10_000
+    as_user(admin_user)
+
+    client.post(
+        f"{REVIEW}/{row.id}",
+        json={"status": "approved", "expires_in_days": 7, "admin_notes": note},
+    )
+
+    [(_, _, _, changes)] = _admin_changes(db_session)
+    expires_at = db_session.query(MCPUserPermission).one().expires_at
+    assert changes == {
+        "user_id": regular_user.id,
+        "username": regular_user.username,
+        "expires_at": expires_at.isoformat(),
+        "admin_notes": "n" * 1_000 + "...",
+    }
+    db_session.refresh(row)
+    assert row.admin_notes == note
 
 
 def test_taking_access_away_is_audited_once(
