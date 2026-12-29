@@ -37,7 +37,7 @@ from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.schema import Constraint
+from sqlalchemy.schema import Constraint, UniqueConstraint
 
 from . import models
 from .database import engine
@@ -172,7 +172,7 @@ def _has_check_constraint(connection: Connection, table: Table) -> bool:
             text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
             {"name": table.name},
         ).scalar_one()
-        return bool(re.search(r"\bCHECK\s*\(", _SQLITE_QUOTED.sub("x", ddl), re.I))
+        return bool(re.search(r"\bCHECK\s*\(", _SQLITE_QUOTED.sub(" ", ddl), re.I))
     # MariaDB adds one to each JSON column by itself.
     own = {
         f"json_valid({column.name})"
@@ -204,6 +204,25 @@ def _unique_expression_indexes(connection: Connection, table: Table) -> list[str
         )
     # Alembic compares PostgreSQL's.
     return []
+
+
+def _extra_unique_columns(connection: Connection, table: Table) -> list[str]:
+    """The columns of SQLite's UNIQUE constraints that 0.1.0 did not create.
+
+    Alembic skips those without a name. It does find the ones that are missing.
+    """
+    if connection.dialect.name != "sqlite":
+        return []
+    expected = {
+        frozenset(constraint.columns.keys())
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    indexes = connection.exec_driver_sql(f"PRAGMA index_list({table.name})")
+    names = [index.name for index in indexes if index.origin == "u"]
+    parts = text("SELECT name FROM pragma_index_info(:name) ORDER BY seqno")
+    actual = [connection.execute(parts, {"name": n}).scalars().all() for n in names]
+    return [", ".join(c) for c in actual if frozenset(c) not in expected]
 
 
 def _generates_ids(connection: Connection, table: Table) -> bool:
@@ -241,6 +260,10 @@ def _check_what_alembic_skips(connection: Connection) -> None:
             )
         if _has_check_constraint(connection, table):
             problems.append(f"{name} has a CHECK constraint")
+        problems += [
+            f"{name} has a UNIQUE constraint on ({columns})"
+            for columns in _extra_unique_columns(connection, table)
+        ]
         problems += [
             f"{name} has a unique index on an expression, {index}"
             for index in _unique_expression_indexes(connection, table)

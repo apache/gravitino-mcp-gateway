@@ -395,6 +395,36 @@ def test_a_check_constraint_is_a_difference_to_fix(database):
     assert "audit_logs has a CHECK constraint" in _refusal(database)
 
 
+@pytest.mark.parametrize(
+    "old, new, problem",
+    [
+        (
+            "PRIMARY KEY (id)",
+            "PRIMARY KEY (id), UNIQUE (service, status)",
+            "audit_logs has a UNIQUE constraint on (service, status)",
+        ),
+        (
+            "service VARCHAR(100)",
+            "service VARCHAR(100) UNIQUE",
+            "audit_logs has a UNIQUE constraint on (service)",
+        ),
+        (
+            "PRIMARY KEY (id)",
+            "PRIMARY KEY (id), CHECK/* it */(service <> '')",
+            "audit_logs has a CHECK constraint",
+        ),
+    ],
+)
+def test_unnamed_sqlite_constraints_are_differences_to_fix(tmp_path, old, new, problem):
+    engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
+    try:
+        _load_release(engine)
+        _recreate_audit_logs(engine, old, new)
+        assert problem in _refusal(engine)
+    finally:
+        engine.dispose()
+
+
 def test_the_word_check_elsewhere_is_no_constraint(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
     try:
