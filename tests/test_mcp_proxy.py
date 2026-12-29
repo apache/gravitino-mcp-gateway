@@ -25,6 +25,7 @@ session IDs, GET and DELETE.
 import asyncio
 import base64
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -124,6 +125,13 @@ def fixture_upstream(monkeypatch):
             backend.post = AsyncMock(return_value=reply)
         else:
             backend.post = AsyncMock(side_effect=reply)
+
+        # The gateway streams replies; tests read the calls from ``post``.
+        @asynccontextmanager
+        async def _stream(_method, url, **kwargs):
+            yield await backend.post(url, **kwargs)
+
+        backend.stream = _stream
         monkeypatch.setattr(mcp_server, "_get_mcp_http_client", lambda: backend)
         return backend
 
@@ -579,6 +587,33 @@ def test_a_reply_sent_as_a_stream_is_unwrapped(
     resp = client.post("/mcp/trino", json=_jsonrpc(method, {"name": "execute_query"}))
 
     assert _message(resp)["result"] == {"rows": [[7]]}
+
+
+@pytest.mark.parametrize("method", ["tools/list", "tools/call"])
+def test_a_reply_over_the_limit_is_refused_audited_and_counted(
+    client, person, mcp_entry, db_session, upstream, monkeypatch, method
+):
+    monkeypatch.setattr(settings, "MAX_RESPONSE_BYTES", 2000)
+    upstream(_result({"content": [{"type": "text", "text": "x" * 2000}]}))
+    message = "Backend MCP response is larger than the limit of 2000 bytes"
+
+    with patch.object(mcp_server, "record_response_refused") as refused:
+        resp = client.post(
+            "/mcp/trino", json=_jsonrpc(method, {"name": "execute_query"})
+        )
+
+    assert resp.status_code == (200 if method == "tools/call" else 502)
+    assert _message(resp) == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32000, "message": message},
+    }
+    (row,) = db_session.query(AuditLog).all()
+    assert row.status == "error"
+    # Only the type of an exception is audited for methods other than tools/call.
+    audited = message if method == "tools/call" else "ResponseTooLargeError"
+    assert row.error_message == audited
+    refused.assert_called_once_with("trino")
 
 
 @pytest.mark.parametrize("method", ["tools/list", "tools/call"])

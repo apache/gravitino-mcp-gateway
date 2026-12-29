@@ -30,6 +30,48 @@ from ..config import settings
 logger = logging.getLogger(__name__)
 
 
+class ResponseTooLargeError(Exception):
+    """An MCP server's reply is larger than MAX_RESPONSE_BYTES."""
+
+    def __init__(self):
+        super().__init__(
+            "Backend MCP response is larger than the limit of "
+            f"{settings.MAX_RESPONSE_BYTES} bytes"
+        )
+
+
+async def _post(
+    client: httpx.AsyncClient,
+    mcp_url: str,
+    body: dict,
+    headers: dict,
+    read_404: bool = True,
+) -> httpx.Response:
+    """POST to an MCP server and read its reply, up to MAX_RESPONSE_BYTES.
+
+    The bytes are counted as they arrive, after decompression, so a reply over
+    the limit raises ResponseTooLargeError without being read in full. Without
+    ``read_404``, a 404 comes back with no content, whatever its size.
+    """
+    async with client.stream("POST", mcp_url, json=body, headers=headers) as resp:
+        if resp.status_code == 404 and not read_404:
+            return httpx.Response(404, request=resp.request)
+        chunks, size = [], 0
+        async for chunk in resp.aiter_bytes():
+            size += len(chunk)
+            if size > settings.MAX_RESPONSE_BYTES:
+                raise ResponseTooLargeError()
+            chunks.append(chunk)
+    # The content is no longer compressed or chunked as these headers say.
+    # Copied as httpx.Headers, which keeps the bytes of values that aren't ASCII.
+    kept = httpx.Headers(resp.headers)
+    for name in ("content-encoding", "content-length", "transfer-encoding"):
+        kept.pop(name, None)
+    return httpx.Response(
+        resp.status_code, headers=kept, content=b"".join(chunks), request=resp.request
+    )
+
+
 def read_jsonrpc_message(response: httpx.Response) -> dict:
     """The JSON-RPC message in an MCP server's reply, sent as JSON or as SSE.
 
@@ -141,8 +183,10 @@ async def post_to_upstream(
     An MCP server answers 404 for a session it does not know, for example after a
     restart, and the client must then initialize a new one (Streamable HTTP).
     """
-    resp = await client.post(mcp_url, json=body, headers=headers)
-    if resp.status_code != 404 or "Mcp-Session-Id" not in headers:
+    in_session = "Mcp-Session-Id" in headers
+    # Only the status of such a 404 matters, so it is not held to the size limit.
+    resp = await _post(client, mcp_url, body, headers, read_404=not in_session)
+    if resp.status_code != 404 or not in_session:
         return resp
 
     logger.info("%s no longer knows the MCP session; starting a new one", service)
@@ -153,7 +197,7 @@ async def post_to_upstream(
     )
     if session_id:
         headers["Mcp-Session-Id"] = session_id
-    return await client.post(mcp_url, json=body, headers=headers)
+    return await _post(client, mcp_url, body, headers)
 
 
 async def _mcp_initialize(
@@ -165,9 +209,10 @@ async def _mcp_initialize(
     """Initialize with the server: its session ID, "" for a server that keeps no
     session, or None if initialize failed."""
     try:
-        resp = await client.post(
+        resp = await _post(
+            client,
             mcp_url,
-            json={
+            {
                 "jsonrpc": "2.0",
                 "method": "initialize",
                 "params": {
@@ -177,7 +222,7 @@ async def _mcp_initialize(
                 },
                 "id": 0,
             },
-            headers={
+            {
                 **extra_headers,
                 **auth_headers,
                 "Content-Type": "application/json",
@@ -192,10 +237,11 @@ async def _mcp_initialize(
         session_id = resp.headers.get("mcp-session-id", "")
         if session_id:
             # Send initialized notification
-            notif_resp = await client.post(
+            notif_resp = await _post(
+                client,
                 mcp_url,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                headers={
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {
                     **extra_headers,
                     **auth_headers,
                     "Content-Type": "application/json",

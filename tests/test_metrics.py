@@ -20,7 +20,12 @@
 import pytest
 from prometheus_client import REGISTRY
 
-from mcp_gateway.metrics import metric_method, record_token_refresh, record_tool_call
+from mcp_gateway.metrics import (
+    metric_method,
+    record_response_refused,
+    record_token_refresh,
+    record_tool_call,
+)
 
 
 def _value(name, labels):
@@ -63,6 +68,15 @@ def test_a_tool_call_without_labels_is_counted_as_unknown():
     record_tool_call(None, None, None, duration_ms=None)
 
     assert _value("mcp_gateway_tool_calls_total", labels) == before + 1
+
+
+def test_a_refused_response_is_counted_by_server():
+    labels = {"service": "trino"}
+    before = _value("mcp_gateway_responses_refused_total", labels)
+
+    record_response_refused("trino")
+
+    assert _value("mcp_gateway_responses_refused_total", labels) == before + 1
 
 
 @pytest.mark.parametrize("success, result", [(True, "success"), (False, "failure")])

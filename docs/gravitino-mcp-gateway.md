@@ -120,6 +120,7 @@ The main settings are:
 | `AUDIT_LOG_DIR`, `AUDIT_LOG_FILE_DAYS` | Directory where the gateway also writes the audit log to files, none by default, and how many days it keeps them, 90 by default; 0 keeps them for ever. See [Keep the audit log in files](#keep-the-audit-log-in-files). |
 | `HOST`, `PORT` | Where the gateway listens, `0.0.0.0` and `8000` by default. |
 | `MAX_REQUEST_BYTES` | The largest request body the gateway reads, 10 MiB by default. |
+| `MAX_RESPONSE_BYTES` | The largest reply the gateway reads from an MCP server, counted uncompressed, 10 MiB by default. A larger one is refused with an error that names the limit, not cut short. |
 | `ENVIRONMENT` | `production`, which the Docker image sets, turns on the checks in [In production](#in-production). |
 
 `mcp_gateway/config.py` lists every setting and its default.
