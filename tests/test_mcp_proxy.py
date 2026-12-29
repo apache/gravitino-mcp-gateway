@@ -25,7 +25,6 @@ session IDs, GET and DELETE.
 import asyncio
 import base64
 import json
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -40,14 +39,22 @@ from mcp_gateway.models import (
     AuditLog,
     MCPCatalog,
     MCPUserPermission,
-    ServiceAccountCredentials,
 )
 from mcp_gateway.routes import mcp_server
+from tests.mcp_utils import (
+    INVALID,
+    SSE,
+    TIMED_OUT,
+    UNREACHABLE,
+    mcp_error,
+    mcp_reply,
+    mcp_result,
+    register_service_account,
+)
 from tests.request_utils import make_starlette_request
 
 # Headers the gateway itself sets on every call to a server.
 GATEWAY_HEADERS = {"Authorization", "Content-Type", "Accept"}
-SSE = "text/event-stream"
 
 
 def _jsonrpc(method, params=None):
@@ -59,27 +66,6 @@ def _jsonrpc(method, params=None):
 
 def _tool_call(name="execute_query"):
     return _jsonrpc("tools/call", {"name": name})
-
-
-def _reply(payload, *, content_type="application/json", status=200):
-    """An MCP server's reply; a string payload is sent as it is."""
-    text = payload if isinstance(payload, str) else json.dumps(payload)
-    return httpx.Response(
-        status,
-        headers={"Content-Type": content_type},
-        content=text.encode(),
-        request=httpx.Request("POST", "http://trino-mcp:8080/mcp"),
-    )
-
-
-def _result(result):
-    return _reply({"jsonrpc": "2.0", "id": 1, "result": result})
-
-
-def _error(message):
-    return _reply(
-        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": message}}
-    )
 
 
 def _message(resp):
@@ -96,60 +82,6 @@ def _sent(backend, method):
         if call.kwargs["json"].get("method") == method:
             return call.kwargs["headers"]
     return None
-
-
-def _register(db, service_account, allowed):
-    db.add(
-        ServiceAccountCredentials(
-            service_account_id=service_account.id,
-            provider="google",
-            service_account_name="svc-test@example.iam.gserviceaccount.com",
-            allowed_services=allowed,
-            created_by=service_account.id,
-        )
-    )
-    db.commit()
-
-
-@pytest.fixture(name="upstream")
-def fixture_upstream(monkeypatch):
-    """Stand in for the MCP server, which answers every POST with ``reply``.
-
-    ``reply`` is a response, or an exception to raise or a function to call instead.
-    """
-
-    def _install(reply=None):
-        reply = _result({"tools": []}) if reply is None else reply
-        backend = MagicMock()
-        if isinstance(reply, httpx.Response):
-            backend.post = AsyncMock(return_value=reply)
-        else:
-            backend.post = AsyncMock(side_effect=reply)
-
-        # The gateway streams replies; tests read the calls from ``post``.
-        @asynccontextmanager
-        async def _stream(_method, url, **kwargs):
-            yield await backend.post(url, **kwargs)
-
-        backend.stream = _stream
-        monkeypatch.setattr(mcp_server, "_get_mcp_http_client", lambda: backend)
-        return backend
-
-    return _install
-
-
-@pytest.fixture(name="_connected")
-def fixture_connected(monkeypatch):
-    """The caller has a token for the server, so OAuth servers can be called."""
-    tokens = MagicMock()
-    tokens.get_token = AsyncMock(return_value="backend-token")
-    monkeypatch.setattr(mcp_server, "TokenManager", lambda db: tokens)
-
-
-@pytest.fixture(name="person")
-def fixture_person(as_user, regular_user, _connected):
-    """A person signed in to the gateway and connected to the server."""
-    return as_user(regular_user)
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +156,7 @@ def test_a_service_account_is_refused_a_server_it_was_not_granted(
     client, as_user, service_account, mcp_entry, db_session, upstream, allowed
 ):
     if allowed is not None:
-        _register(db_session, service_account, allowed)
+        register_service_account(db_session, service_account, allowed)
     backend = upstream()
     as_user(service_account)
 
@@ -240,7 +172,7 @@ def test_a_service_account_needs_no_approval_for_a_server_it_was_granted(
 ):
     """Its registration is the only gate; the people's permission table is not."""
     mcp_entry.requires_approval = True
-    _register(db_session, service_account, ["trino"])
+    register_service_account(db_session, service_account, ["trino"])
     backend = upstream()
     as_user(service_account)
 
@@ -410,7 +342,7 @@ def test_a_service_account_without_downstream_credentials_is_refused(
     client, as_user, service_account, mcp_entry, db_session, upstream, monkeypatch
 ):
     mcp_entry.service_auth_type = "credential_forward"
-    _register(db_session, service_account, ["trino"])
+    register_service_account(db_session, service_account, ["trino"])
     monkeypatch.setattr(
         mcp_server, "build_credential_forward_headers", AsyncMock(return_value=None)
     )
@@ -428,7 +360,7 @@ def test_a_service_account_forwards_its_downstream_credentials(
     client, as_user, service_account, mcp_entry, db_session, upstream, monkeypatch
 ):
     mcp_entry.service_auth_type = "credential_forward"
-    _register(db_session, service_account, ["trino"])
+    register_service_account(db_session, service_account, ["trino"])
     monkeypatch.setattr(
         mcp_server,
         "build_credential_forward_headers",
@@ -487,11 +419,6 @@ def test_only_the_configured_caller_headers_reach_the_server(
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(name="list_tools_only")
-def fixture_list_tools_only(monkeypatch):
-    monkeypatch.setitem(settings.MCP_TOOL_FILTERS, "trino", ["list_"])
-
-
 def test_a_tool_outside_the_filter_is_refused_and_audited(
     client, person, mcp_entry, db_session, upstream, list_tools_only
 ):
@@ -524,7 +451,7 @@ def test_a_tools_list_holds_only_the_tools_the_filter_allows(
     client, person, mcp_entry, upstream, list_tools_only
 ):
     tools = [{"name": "list_catalogs"}, {"name": "drop_table"}, "junk", {"name": 7}]
-    upstream(_result({"tools": tools}))
+    upstream(mcp_result({"tools": tools}))
 
     resp = client.post("/mcp/trino", json=_jsonrpc("tools/list"))
 
@@ -535,14 +462,11 @@ def test_a_tools_list_holds_only_the_tools_the_filter_allows(
 # The server's reply
 # ---------------------------------------------------------------------------
 
-TIMED_OUT = f"Backend MCP timeout after {settings.MCP_TOOL_CALL_TIMEOUT}s"
-UNREACHABLE = "Backend MCP connection error: the server could not be reached"
-INVALID = "Backend MCP returned an invalid response"
 UPSTREAM_FAILURES = [
     (httpx.TimeoutException("slow"), 504, -32000, TIMED_OUT),
-    (_reply({}, status=503), 502, -32000, "Backend MCP error: 503"),
+    (mcp_reply({}, status=503), 502, -32000, "Backend MCP error: 503"),
     (httpx.ConnectError("no route to mcp.corp.internal"), 502, -32000, UNREACHABLE),
-    (_reply("data: still working\n\n", content_type=SSE), 502, -32000, INVALID),
+    (mcp_reply("data: still working\n\n", content_type=SSE), 502, -32000, INVALID),
     (RuntimeError("boom"), 500, -32603, "Internal error"),
 ]
 
@@ -577,7 +501,7 @@ def test_a_reply_sent_as_a_stream_is_unwrapped(
 
     SSE lets a field's value follow the colon with or without a space."""
     upstream(
-        _reply(
+        mcp_reply(
             f"{field}still working\n\n"
             f'{field}{{"jsonrpc": "2.0", "id": 1, "result": {{"rows": [[7]]}}}}\n\n',
             content_type=SSE,
@@ -594,7 +518,7 @@ def test_a_reply_over_the_limit_is_refused_audited_and_counted(
     client, person, mcp_entry, db_session, upstream, monkeypatch, method
 ):
     monkeypatch.setattr(settings, "MAX_RESPONSE_BYTES", 2000)
-    upstream(_result({"content": [{"type": "text", "text": "x" * 2000}]}))
+    upstream(mcp_result({"content": [{"type": "text", "text": "x" * 2000}]}))
     message = "Backend MCP response is larger than the limit of 2000 bytes"
 
     with patch.object(mcp_server, "record_response_refused") as refused:
@@ -620,7 +544,7 @@ def test_a_reply_over_the_limit_is_refused_audited_and_counted(
 def test_an_empty_reply_is_an_error_with_the_requests_id(
     client, person, mcp_entry, upstream, method
 ):
-    upstream(_reply(""))
+    upstream(mcp_reply(""))
 
     resp = client.post("/mcp/trino", json=_jsonrpc(method, {"name": "execute_query"}))
 
@@ -633,7 +557,7 @@ def test_an_empty_reply_is_an_error_with_the_requests_id(
 
 @pytest.mark.parametrize(
     "initialize, initializes",
-    [(_result({}), 1), (_reply("", status=500), 2)],
+    [(mcp_result({}), 1), (mcp_reply("", status=500), 2)],
     ids=["a server that keeps no session", "initialize failed"],
 )
 def test_a_server_that_keeps_no_session_is_initialized_once(
@@ -644,7 +568,9 @@ def test_a_server_that_keeps_no_session_is_initialized_once(
     def reply(
         url, json, headers
     ):  # pylint: disable=redefined-outer-name,unused-argument
-        return initialize if json["method"] == "initialize" else _result({"tools": []})
+        return (
+            initialize if json["method"] == "initialize" else mcp_result({"tools": []})
+        )
 
     backend = upstream(reply)
 
@@ -691,7 +617,7 @@ def test_a_call_is_audited_by_what_was_called_and_counted_by_mcp_method(
     client, person, mcp_entry, db_session, upstream, body, tool_name, method, label
 ):
     """Callers choose tool names and methods, so metrics must not label by them."""
-    upstream(_result({}))
+    upstream(mcp_result({}))
 
     with patch("mcp_gateway.audit.record_tool_call") as record:
         client.post("/mcp/trino", json=body)
@@ -703,7 +629,7 @@ def test_a_call_is_audited_by_what_was_called_and_counted_by_mcp_method(
 
 # A server that refuses a tool call, as Gravitino does when it denies access,
 # returns a result with isError set, not a JSON-RPC error.
-TOOL_REFUSED = _result(
+TOOL_REFUSED = mcp_result(
     {"isError": True, "content": [{"type": "text", "text": "ForbiddenException"}]}
 )
 
@@ -712,10 +638,14 @@ TOOL_REFUSED = _result(
     "body, reply, error",
     [
         (_tool_call(), TOOL_REFUSED, "ForbiddenException"),
-        (_tool_call(), _error("syntax error"), "syntax error"),
-        (_jsonrpc("tools/list"), _error("table not found"), "table not found"),
+        (_tool_call(), mcp_error("syntax error"), "syntax error"),
+        (_jsonrpc("tools/list"), mcp_error("table not found"), "table not found"),
         # MCP servers can send anything; none of it may turn into a 500.
-        (_jsonrpc("tools/list"), _reply({"id": 1, "error": "boom"}), "Unknown error"),
+        (
+            _jsonrpc("tools/list"),
+            mcp_reply({"id": 1, "error": "boom"}),
+            "Unknown error",
+        ),
     ],
 )
 def test_a_call_the_server_failed_is_audited_as_an_error(
@@ -732,7 +662,7 @@ def test_a_call_the_server_failed_is_audited_as_an_error(
 def test_a_failed_audit_write_does_not_break_the_stream(
     client, person, mcp_entry, upstream
 ):
-    upstream(_result({"rows": []}))
+    upstream(mcp_result({"rows": []}))
 
     with patch.object(
         mcp_server.AuditLogger,
@@ -763,7 +693,7 @@ def test_a_slow_tool_call_is_kept_alive_with_heartbeats(
         return await real_wait(tasks, timeout=timeout)
 
     monkeypatch.setattr(mcp_server.asyncio, "wait", _wait)
-    upstream(_result({"rows": []}))
+    upstream(mcp_result({"rows": []}))
 
     resp = client.post("/mcp/trino", json=_tool_call())
 
@@ -842,7 +772,7 @@ def test_the_database_connection_is_released_while_the_server_works(
 
     async def _reply_later(*args, **kwargs):
         in_transaction.append(db_session.in_transaction())
-        return _result({})
+        return mcp_result({})
 
     upstream(_reply_later)
 
