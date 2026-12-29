@@ -449,6 +449,31 @@ def test_the_summary_counts_calls_and_successes(
     assert body["errors_by_service"] == [{"service": "hive", "errors": 1}]
 
 
+def test_the_summary_accounts_for_calls_of_every_status(
+    client, db_session, regular_user, as_user
+):
+    _log(db_session, regular_user, duration_ms=100)
+    _log(db_session, regular_user, status="error", duration_ms=300)
+    _log(db_session, regular_user, status="cancelled", duration_ms=50)
+    _log(db_session, regular_user, status="unauthorized", duration_ms=0)
+    _log(db_session, regular_user, status="unauthorized", duration_ms=0)
+    _log(db_session, regular_user, method="admin", duration_ms=0)
+    as_user(regular_user)
+
+    body = client.get(SUMMARY).json()
+
+    assert body["calls_by_status"] == {
+        "success": 2,
+        "error": 1,
+        "cancelled": 1,
+        "unauthorized": 2,
+    }
+    assert (body["total_calls"], body["success_rate"]) == (6, 33.33)
+    # A refusal is not a server's error. Neither it nor an admin's change has a response time.
+    assert body["errors_by_service"] == [{"service": "trino", "errors": 1}]
+    assert body["average_response_time_ms"] == 150.0
+
+
 def test_a_summary_without_calls_reports_zeroes(client, regular_user, as_user):
     as_user(regular_user)
 
