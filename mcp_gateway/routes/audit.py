@@ -34,7 +34,7 @@ from sqlalchemy import and_, case, desc, func, or_
 from sqlalchemy.orm import Query as SqlQuery
 from sqlalchemy.orm import Session
 
-from ..audit import ADMIN_AUDIT_METHOD
+from ..audit import ADMIN_AUDIT_METHOD, fit_column
 from ..config import settings
 from ..database import get_db
 from ..models import AuditLog, MCPCatalog, MCPUserPermission, User
@@ -83,6 +83,7 @@ _CSV_HEADER = [
     "IP Address",
     "Request Headers",
     "Error",
+    "Client ID",
 ]
 
 
@@ -203,6 +204,7 @@ def _filtered_logs(
     pinned_user_id: Optional[int],
     *,
     user_id: Optional[int] = None,
+    client_id: Optional[str] = None,
     service: Optional[str] = None,
     tool_name: Optional[str] = None,
     status: Optional[str] = None,
@@ -223,6 +225,8 @@ def _filtered_logs(
 
     if service:
         query = query.filter(AuditLog.service == service)
+    if client_id:
+        query = query.filter(AuditLog.client_id == fit_column("client_id", client_id))
     if tool_name:
         query = query.filter(AuditLog.tool_name == tool_name)
     if status:
@@ -240,6 +244,7 @@ async def get_audit_logs(
     tool_name: Optional[str] = None,
     status: Optional[str] = None,
     user_id: Optional[int] = None,
+    client_id: Optional[str] = None,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     limit: int = Query(default=100, ge=1, le=1000),
@@ -255,6 +260,7 @@ async def get_audit_logs(
     - tool_name: Filter by tool name
     - status: Filter by status ("success", "error", "unauthorized", "cancelled")
     - user_id: Filter by user (admins only)
+    - client_id: Filter by OAuth client ID
     - start_date: Filter by date range start
     - end_date: Filter by date range end
     """
@@ -262,6 +268,7 @@ async def get_audit_logs(
         db,
         _pinned_user_id(current_user),
         user_id=user_id,
+        client_id=client_id,
         service=service,
         tool_name=tool_name,
         status=status,
@@ -284,6 +291,7 @@ async def get_audit_logs(
                 "id": log.id,
                 "user_id": log.user_id,
                 "username": log.username,
+                "client_id": log.client_id,
                 "service": log.service,
                 "tool_name": log.tool_name,
                 "method": log.method,
@@ -320,6 +328,7 @@ async def get_audit_log_detail(
         "id": log.id,
         "user_id": log.user_id,
         "username": log.username,
+        "client_id": log.client_id,
         "service": log.service,
         "tool_name": log.tool_name,
         "method": log.method,
@@ -358,6 +367,7 @@ def _csv_row(log: AuditLog) -> list:
         _csv_text(log.ip_address),
         _csv_text(json.dumps(log.request_headers)) if log.request_headers else "",
         _csv_text(log.error_message or ""),
+        _csv_text(log.client_id or ""),
     ]
 
 
@@ -376,6 +386,7 @@ async def export_audit_logs_csv(
     tool_name: Optional[str] = None,
     status: Optional[str] = None,
     user_id: Optional[int] = None,
+    client_id: Optional[str] = None,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     days: Optional[int] = Query(default=None, ge=0, le=MAX_DAYS),
@@ -395,6 +406,7 @@ async def export_audit_logs_csv(
             db,
             _pinned_user_id(current_user),
             user_id=user_id,
+            client_id=client_id,
             service=service,
             tool_name=tool_name,
             status=status,
@@ -421,6 +433,7 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
     service: Optional[str] = None,
     tool_name: Optional[str] = None,
     user_id: Optional[int] = None,
+    client_id: Optional[str] = None,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     current_user: User = Depends(get_user_from_bearer_token),
@@ -438,6 +451,7 @@ async def get_analytics_summary(  # pylint: disable=too-many-locals
         db,
         pinned_user_id,
         user_id=user_id,
+        client_id=client_id,
         service=service,
         tool_name=tool_name,
         start_date=start_date

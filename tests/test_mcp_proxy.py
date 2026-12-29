@@ -764,6 +764,70 @@ async def test_a_stream_the_client_leaves_is_audited_as_cancelled(
     assert kwargs["tool_name"] == "execute_query"
 
 
+def test_a_tool_call_keeps_the_verified_oauth_client_id(
+    client, regular_user, _connected, mcp_entry, db_session, upstream, monkeypatch
+):
+    """Streamed tools/call bypasses track_tool_call and must still persist client_id."""
+    from fastapi import Request
+
+    from mcp_gateway.main import app
+    from mcp_gateway.oauth_auth import get_user_from_bearer_token
+
+    async def _auth_with_client(request: Request):
+        request.state.client_id = "proxy-agent-1"
+        return regular_user
+
+    monkeypatch.setitem(
+        app.dependency_overrides, get_user_from_bearer_token, _auth_with_client
+    )
+    upstream(mcp_result({}))
+
+    resp = client.post("/mcp/trino", json=_tool_call("execute_query"))
+
+    assert resp.status_code == 200
+    (row,) = db_session.query(AuditLog).all()
+    assert (row.tool_name, row.status, row.client_id) == (
+        "execute_query",
+        "success",
+        "proxy-agent-1",
+    )
+
+
+async def test_a_cancelled_stream_persists_the_verified_oauth_client_id(
+    regular_user, mcp_entry, db_session, upstream, monkeypatch
+):
+    async def _still_waiting(tasks, timeout=None):
+        return set(), set(tasks)
+
+    upstream(_never_returns)
+    monkeypatch.setattr(mcp_server.asyncio, "wait", _still_waiting)
+    monkeypatch.setattr(mcp_server, "SessionLocal", lambda: db_session)
+    monkeypatch.setattr(db_session, "close", lambda: None)
+
+    request = make_starlette_request(method="POST", path="/mcp/trino")
+    request.state.client_id = "proxy-agent-1"
+    response = mcp_server._stream_tool_call(  # pylint: disable=protected-access
+        body=_tool_call(),
+        request_id=1,
+        mcp=mcp_entry,
+        auth_headers={},
+        current_user=regular_user,
+        method="tools/call",
+        request=request,
+    )
+    stream = response.body_iterator
+    assert await anext(stream) == ": heartbeat\n\n"
+    await stream.aclose()
+
+    (row,) = db_session.query(AuditLog).all()
+    assert (row.tool_name, row.status, row.error_message, row.client_id) == (
+        "execute_query",
+        "cancelled",
+        CANCELLED,
+        "proxy-agent-1",
+    )
+
+
 def test_the_database_connection_is_released_while_the_server_works(
     client, person, mcp_entry, db_session, upstream
 ):

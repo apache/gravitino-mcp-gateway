@@ -233,7 +233,7 @@ def _tool_call_outcome(  # pylint: disable=too-many-return-statements
     return message, "error" if failure is not None else "success", failure
 
 
-def _stream_tool_call(  # pylint: disable=too-many-arguments
+def _stream_tool_call(  # pylint: disable=too-many-arguments,too-many-locals
     body: dict,
     request_id,
     mcp,
@@ -257,6 +257,7 @@ def _stream_tool_call(  # pylint: disable=too-many-arguments
     service = mcp.service_id
     ip_address = request.client.host if request.client else None
     user_agent = request.headers.get("user-agent")
+    client_id = getattr(request.state, "client_id", None)
     request_params = body.get("params", {})
     workload_headers = get_workload_forward_headers(request)
 
@@ -297,6 +298,7 @@ def _stream_tool_call(  # pylint: disable=too-many-arguments
                 duration_ms=duration_ms,
                 ip_address=ip_address,
                 user_agent=user_agent,
+                client_id=client_id,
             )
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception("Failed to write streaming audit log")

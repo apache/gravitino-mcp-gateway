@@ -343,14 +343,26 @@ def test_a_page_size_out_of_bounds_is_refused(client, regular_user, as_user, lim
 
 
 @pytest.mark.parametrize(
-    "request_headers, error_message, cells",
+    "request_headers, error_message, client_id, cells",
     [
-        ({"x-trace": "abc"}, "boom", ['{"x-trace": "abc"}', "boom"]),
-        (None, None, ["", ""]),
+        (
+            {"x-trace": "abc"},
+            "boom",
+            "agent-a",
+            ['{"x-trace": "abc"}', "boom", "agent-a"],
+        ),
+        (None, None, None, ["", "", ""]),
     ],
 )
 def test_the_export_is_a_csv_file_with_a_row_per_call(
-    client, db_session, regular_user, as_user, request_headers, error_message, cells
+    client,
+    db_session,
+    regular_user,
+    as_user,
+    request_headers,
+    error_message,
+    client_id,
+    cells,
 ):
     _log(
         db_session,
@@ -359,6 +371,7 @@ def test_the_export_is_a_csv_file_with_a_row_per_call(
         ip_address="10.0.0.1",
         request_headers=request_headers,
         error_message=error_message,
+        client_id=client_id,
     )
     as_user(regular_user)
 
@@ -380,6 +393,7 @@ def test_the_export_is_a_csv_file_with_a_row_per_call(
         "IP Address",
         "Request Headers",
         "Error",
+        "Client ID",
     ]
     assert row[1:] == [
         regular_user.username,
@@ -505,3 +519,53 @@ def test_the_summary_names_its_period(client, regular_user, as_user, params, lab
     as_user(regular_user)
 
     assert client.get(SUMMARY, params=params).json()["period"] == label
+
+
+@pytest.mark.parametrize("endpoint", SERVICES_FROM)
+def test_calls_can_be_filtered_by_client_id(
+    client, db_session, regular_user, as_user, endpoint
+):
+    _log(db_session, regular_user, service="from-a", client_id="agent-a")
+    _log(db_session, regular_user, service="from-b", client_id="agent-b")
+    _log(db_session, regular_user, service="legacy", client_id=None)
+    as_user(regular_user)
+
+    assert SERVICES_FROM[endpoint](client, {"client_id": "agent-a"}) == ["from-a"]
+
+
+@pytest.mark.parametrize("endpoint", SERVICES_FROM)
+def test_a_client_id_filter_over_the_column_limit_matches_the_stored_prefix(
+    client, db_session, regular_user, as_user, endpoint
+):
+    long_id = "c" * 300
+    _log(db_session, regular_user, service="long-client", client_id=long_id[:255])
+    as_user(regular_user)
+
+    assert SERVICES_FROM[endpoint](client, {"client_id": long_id}) == ["long-client"]
+
+
+@pytest.mark.parametrize("endpoint", SERVICES_FROM)
+def test_client_id_filter_distinguishes_case(
+    client, db_session, regular_user, as_user, endpoint
+):
+    _log(db_session, regular_user, service="upper-a", client_id="Agent-A")
+    _log(db_session, regular_user, service="lower-a", client_id="agent-a")
+    as_user(regular_user)
+
+    assert SERVICES_FROM[endpoint](client, {"client_id": "Agent-A"}) == ["upper-a"]
+    assert SERVICES_FROM[endpoint](client, {"client_id": "agent-a"}) == ["lower-a"]
+
+
+def test_client_id_is_returned_on_log_list_and_detail(
+    client, db_session, regular_user, as_user
+):
+    entry = _log(db_session, regular_user, client_id="agent-a")
+    legacy = _log(db_session, regular_user, client_id=None)
+    as_user(regular_user)
+
+    listed = {item["id"]: item for item in client.get(LOGS).json()["logs"]}
+    assert listed[entry.id]["client_id"] == "agent-a"
+    assert listed[legacy.id]["client_id"] is None
+
+    assert client.get(f"{LOGS}/{entry.id}").json()["client_id"] == "agent-a"
+    assert client.get(f"{LOGS}/{legacy.id}").json()["client_id"] is None

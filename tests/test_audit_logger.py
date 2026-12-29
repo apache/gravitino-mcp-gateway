@@ -25,7 +25,13 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
-from mcp_gateway.audit import PAYLOAD_LENGTH, AuditLogger, tool_call_failure
+from mcp_gateway.audit import (
+    PAYLOAD_LENGTH,
+    AuditLogger,
+    log_refusal,
+    record_admin_change,
+    tool_call_failure,
+)
 from mcp_gateway.config import settings
 from mcp_gateway.models import AuditLog
 from tests.request_utils import make_starlette_request
@@ -278,3 +284,59 @@ async def test_responses_are_not_kept_unless_a_deployment_asks(
     )
 
     assert row.response_data is None
+
+
+async def test_client_id_is_recorded_for_calls_refusals_and_admin_changes(
+    db_session, regular_user, admin_user
+):
+    request = make_starlette_request()
+    request.state.client_id = "agent-client-1"
+
+    async with AuditLogger.track_tool_call(
+        db=db_session,
+        user=regular_user,
+        service="trino",
+        tool_name="query",
+        request=request,
+    ) as tracker:
+        tracker.set_response({})
+
+    await log_refusal(
+        db_session,
+        regular_user,
+        "trino",
+        "tools/call",
+        {"name": "drop_table"},
+        request,
+        "Access denied",
+    )
+
+    record_admin_change(
+        db_session,
+        admin_user,
+        request,
+        service="trino",
+        action="update_server",
+        changes={"name": "Trino"},
+    )
+    db_session.commit()
+
+    rows = db_session.query(AuditLog).order_by(AuditLog.id).all()
+    assert [row.client_id for row in rows] == ["agent-client-1"] * 3
+
+
+async def test_client_id_is_empty_when_request_has_no_oauth_client(
+    db_session, regular_user
+):
+    request = make_starlette_request()
+
+    async with AuditLogger.track_tool_call(
+        db=db_session,
+        user=regular_user,
+        service="trino",
+        tool_name="query",
+        request=request,
+    ) as tracker:
+        tracker.set_response({})
+
+    assert db_session.query(AuditLog).one().client_id is None

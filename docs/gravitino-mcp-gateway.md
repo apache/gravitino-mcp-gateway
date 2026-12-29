@@ -428,9 +428,10 @@ recorded. Nor are reads of a server's tools through `GET /api/v1/catalog/mcps/<s
 (see [Connect an MCP client](#connect-an-mcp-client)).
 
 Each person sees their own calls; admins see everyone's, and can narrow the list to one account with
-its numeric `user_id`, as the log's entries give it. `service`, `tool_name` and `status` (`success`,
-`error`, `unauthorized` or `cancelled`) narrow it further, `start_date` and `end_date` bound the
-period, and `limit`, 100 by default and up to 1,000, and `offset` page through it.
+its numeric `user_id`, as the log's entries give it. `client_id` (the OAuth client ID from a
+verified token, empty when the token names no OAuth client), `service`, `tool_name` and `status`
+(`success`, `error`, `unauthorized` or `cancelled`) narrow it further, `start_date` and `end_date`
+bound the period, and `limit`, 100 by default and up to 1,000, and `offset` page through it.
 `GET /api/v1/audit/logs/export/csv` exports what the caller sees as CSV, with the same filters, up to
 the latest 10,000 calls. The log keeps each call's arguments, and with `AUDIT_LOG_RESPONSES` its
 response, so admins can read them. Arguments whose names look like secrets, such as `password`,
@@ -461,7 +462,7 @@ With `AUDIT_LOG_DIR` set, the gateway also writes each record to a file in that 
 happens, as one line of JSON:
 
 ```json
-{"event": "mcp_audit", "event_id": "0b0e7c1e-6a0f-4c0b-9a55-0c1c2c9f6f0e", "user_id": 7, "username": "alice@example.com", "service": "gravitino", "tool_name": "list_of_tables", "method": "tools/call", "request_params": {"catalog_name": "sales"}, "request_headers": null, "response_data": null, "status": "success", "error_message": null, "duration_ms": 41, "ip_address": "10.0.0.12", "user_agent": "claude-code", "created_at": "2026-12-16T22:15:03.412345Z"}
+{"event": "mcp_audit", "event_id": "0b0e7c1e-6a0f-4c0b-9a55-0c1c2c9f6f0e", "user_id": 7, "username": "alice@example.com", "client_id": "0oa1bc2de3f456789", "service": "gravitino", "tool_name": "list_of_tables", "method": "tools/call", "request_params": {"catalog_name": "sales"}, "request_headers": null, "response_data": null, "status": "success", "error_message": null, "duration_ms": 41, "ip_address": "10.0.0.12", "user_agent": "claude-code", "created_at": "2026-12-16T22:15:03.412345Z"}
 ```
 
 - There is one file a day, in UTC, for each gateway process:

@@ -164,6 +164,13 @@ class AuditLog(Base):
     username = Column(
         String(255), nullable=False, index=True
     )  # Denormalized for easier querying
+    client_id = Column(
+        String(255)
+        .with_variant(String(255, collation="utf8mb4_bin"), "mysql")
+        .with_variant(String(255, collation="utf8mb4_bin"), "mariadb"),
+        nullable=True,
+        index=True,
+    )
     service = Column(
         String(100), nullable=False, index=True
     )  # "metastore", "trino", etc.
