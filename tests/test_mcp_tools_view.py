@@ -20,6 +20,7 @@
 sign-in and tool filter as for an agent, but not a use of the server.
 """
 
+import io
 import json
 import time
 from datetime import datetime, timedelta
@@ -27,10 +28,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import requests
+from fastapi import Request
 
 from mcp_gateway.config import settings
+from mcp_gateway.main import app
 from mcp_gateway.models import AuditLog, MCPUserPermission
 from mcp_gateway.oauth.token_manager import TokenManager
+from mcp_gateway.oauth_auth import get_user_from_bearer_token
 from mcp_gateway.routes import mcp_server, mcp_upstream
 from tests.mcp_utils import (
     INVALID,
@@ -464,7 +469,7 @@ def test_the_size_limit_holds_for_all_pages_together(
     async def _pages(*_args, **kwargs):
         if kwargs["json"].get("method") != "tools/list":
             return mcp_result({})
-        tool = {"name": "a", "description": "x" * 900}
+        tool = {"name": "a", "description": "x" * 700}
         return mcp_result({"tools": [tool], "nextCursor": f"page-{next(pages)}"})
 
     upstream(_pages)
@@ -476,18 +481,124 @@ def test_the_size_limit_holds_for_all_pages_together(
     assert next(pages) == 3
 
 
-@pytest.mark.parametrize("error", [KeyError("access_token"), ValueError("not JSON")])
-def test_a_token_exchange_reply_without_a_token_answers_502(
-    client, as_user, regular_user, mcp_entry, db_session, upstream, monkeypatch, error
+def _token_reply(content, headers=None):
+    """An identity provider's 200 reply to a token exchange."""
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers.update(headers or {})
+    reply.raw = io.BytesIO(content)
+    return reply
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _token_reply(b"{}"),
+        _token_reply(b"[]"),
+        _token_reply(b"<html>Sign in</html>"),
+        _token_reply(b'{"access_token": "t", "expires_in": 1000000000000}'),
+        requests.exceptions.ChunkedEncodingError("cut short"),
+        requests.ConnectionError("no route"),
+    ],
+    ids=["no token", "list", "HTML", "expires_in too large", "cut short", "no route"],
+)
+def test_a_token_exchange_that_gives_no_usable_token_answers_502(
+    client, regular_user, mcp_entry, db_session, upstream, monkeypatch, answer
 ):
+    mcp_entry.auth_type = "oauth"
     mcp_entry.auto_sso_enabled = True
+    mcp_entry.audience = "trino-app"
     db_session.commit()
-    monkeypatch.setattr(TokenManager, "get_token", AsyncMock(side_effect=error))
+
+    def _signed_in(request: Request):
+        request.state.bearer_token = "gateway-token"
+        return regular_user
+
+    monkeypatch.setitem(
+        app.dependency_overrides, get_user_from_bearer_token, _signed_in
+    )
+    encryption = MagicMock(encrypt=lambda token: token)
+    monkeypatch.setattr(
+        "mcp_gateway.oauth.token_manager.get_token_encryption",
+        AsyncMock(return_value=encryption),
+    )
+    exchange = MagicMock(side_effect=[answer])
+    monkeypatch.setattr("mcp_gateway.oauth.oidc_client.requests.post", exchange)
     backend = upstream()
-    as_user(regular_user)
 
     resp = client.get(TOOLS_PATH)
 
+    exchange.assert_called_once()
     assert resp.status_code == 502
     assert "with single sign-on" in resp.json()["detail"]
     backend.post.assert_not_awaited()
+
+
+def test_a_fault_outside_single_sign_on_is_not_blamed_on_it(
+    client, person, mcp_entry, db_session, upstream, monkeypatch
+):
+    """The admin API lets a basic auth server keep the single sign-on flag."""
+    mcp_entry.auth_type = "basic"
+    mcp_entry.auto_sso_enabled = True
+    mcp_entry.basic_auth_username = "gateway"
+    mcp_entry.basic_auth_password_encrypted = "encrypted"
+    db_session.commit()
+    monkeypatch.setattr(
+        mcp_server, "get_token_encryption", AsyncMock(side_effect=ValueError("key"))
+    )
+    upstream()
+
+    with pytest.raises(ValueError, match="key"):
+        client.get(TOOLS_PATH)
+
+
+def test_a_null_error_beside_the_tools_is_not_an_error(
+    client, person, mcp_entry, upstream
+):
+    upstream(mcp_reply({"error": None, "result": {"tools": [{"name": "a"}]}}))
+
+    assert client.get(TOOLS_PATH).json() == {"tools": [{"name": "a"}]}
+
+
+def test_a_compact_reply_of_exactly_the_limit_is_read(
+    client, person, mcp_entry, upstream, monkeypatch
+):
+    tools = [{"name": f"t{n}", "description": "x"} for n in range(50)]
+    reply = json.dumps({"result": {"tools": tools}}, separators=(",", ":"))
+    monkeypatch.setattr(settings, "MAX_RESPONSE_BYTES", len(reply))
+    upstream(mcp_reply(reply))
+
+    assert client.get(TOOLS_PATH).json() == {"tools": tools}
+
+
+def test_tools_the_filter_removes_count_toward_the_size_limit(
+    client, person, mcp_entry, upstream, list_tools_only, monkeypatch
+):
+    monkeypatch.setattr(settings, "MAX_RESPONSE_BYTES", 2000)
+    pages = iter(range(1000))
+
+    async def _pages(*_args, **kwargs):
+        if kwargs["json"].get("method") != "tools/list":
+            return mcp_result({})
+        tool = {"name": "drop_table", "description": "x" * 1200}
+        return mcp_result({"tools": [tool], "nextCursor": f"page-{next(pages)}"})
+
+    upstream(_pages)
+
+    assert client.get(TOOLS_PATH).status_code == 502
+    assert next(pages) == 2
+
+
+def test_the_database_connection_is_released_while_the_tools_are_read(
+    client, person, mcp_entry, db_session, upstream
+):
+    in_transaction = []
+
+    async def _tools(*_args, **_kwargs):
+        in_transaction.append(db_session.in_transaction())
+        return mcp_result({"tools": []})
+
+    upstream(_tools)
+
+    assert client.get(TOOLS_PATH).status_code == 200
+    assert in_transaction and not any(in_transaction)

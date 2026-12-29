@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 import httpx
 import jwt as pyjwt
+import requests
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import inspect
@@ -669,8 +670,8 @@ async def mcp_proxy(  # pylint: disable=too-many-return-statements
 
 async def _call_upstream(
     request: Request, user: User, mcp: MCPCatalog, body: dict, auth_headers: dict
-) -> dict:
-    """Send one JSON-RPC request to the server and return its reply.
+) -> tuple[dict, int]:
+    """Send one JSON-RPC request to the server; its reply, and the reply's size in bytes.
 
     When the server forgot the session in ``auth_headers``, the request is sent
     again in a new one, which replaces it there for the requests that follow.
@@ -714,7 +715,7 @@ async def _call_upstream(
         tools = result.get("tools")
         if isinstance(tools, list):
             result["tools"] = filter_tools(service, tools)
-    return response_data
+    return response_data, len(backend_response.content)
 
 
 # Pages of a tools list read at most, so a server that never stops paging
@@ -746,19 +747,19 @@ async def _read_all_tools(
             "method": "tools/list",
             "params": {"cursor": cursor} if cursor else {},
         }
-        reply = await _call_upstream(request, user, mcp, body, auth_headers)
-        if "error" in reply:
+        reply, reply_size = await _call_upstream(request, user, mcp, body, auth_headers)
+        size += reply_size
+        if size > settings.MAX_RESPONSE_BYTES:
+            raise ResponseTooLargeError()
+        # Some servers send a null error beside a result.
+        if reply.get("error") is not None:
             raise _ToolsReadFailed(text_safe(tool_call_failure(reply)))
         result = reply.get("result")
         page_tools = result.get("tools") if isinstance(result, dict) else None
         if not isinstance(page_tools, list):
             raise ValueError("A tools/list result holds no list of tools")
         # Python reads NaN and lone surrogates, which JSON in UTF-8 can't hold.
-        size += len(
-            json.dumps(page_tools, ensure_ascii=False, allow_nan=False).encode()
-        )
-        if size > settings.MAX_RESPONSE_BYTES:
-            raise ResponseTooLargeError()
+        json.dumps(page_tools, ensure_ascii=False, allow_nan=False).encode()
         # A page can be empty, or empty after the tool filter, and still have more.
         tools.extend(page_tools)
         cursor = result.get("nextCursor")
@@ -831,11 +832,18 @@ async def list_tools_for_viewing(
         return JSONResponse(
             {"detail": refusal.view_message}, status_code=_view_refusal_status(refusal)
         )
-    except (AttributeError, KeyError, TypeError, ValueError):
-        if not mcp.auto_sso_enabled:
+    except (
+        AttributeError,
+        KeyError,
+        OverflowError,
+        TypeError,
+        ValueError,
+        requests.RequestException,
+    ):
+        if not (mcp.auto_sso_enabled and effective_auth_type(mcp, user) == "oauth"):
             raise
-        # The identity provider answered the exchange with something else than a token.
-        logger.exception("Invalid token exchange reply for %s", service)
+        # The identity provider's answer to the exchange held no token to use.
+        logger.exception("Token exchange for %s failed", service)
         return JSONResponse(
             {"detail": _single_sign_on_failed(service)}, status_code=502
         )
@@ -917,7 +925,7 @@ async def _forward(  # pylint: disable=too-many-arguments,too-many-return-statem
             request_params=body.get("params", {}),
             request=request,
         ) as tracker:
-            response_data = await _call_upstream(
+            response_data, _ = await _call_upstream(
                 request, current_user, mcp, body, auth_headers
             )
             tracker.set_response(response_data)
