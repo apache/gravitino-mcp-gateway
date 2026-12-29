@@ -325,12 +325,14 @@ def _index_audit_logs(database, unique=""):
 
 
 def test_an_index_that_an_operator_added_is_kept(database, caplog):
+    caplog.set_level("INFO")
     _load_release(database)
     _index_audit_logs(database)
 
     migrate.ensure_schema(database, auto=True)
 
     assert "my_audit_perf on audit_logs" in caplog.text
+    assert "Detected removed index" not in caplog.text
     indexes = {i["name"] for i in inspect(database).get_indexes("audit_logs")}
     assert "my_audit_perf" in indexes
 
@@ -347,6 +349,47 @@ def test_an_extra_unique_index_is_a_difference_to_fix(database):
     assert "audit_logs my_audit_perf (service, created_at)" in message
     assert "Fix the differences listed" in message
     assert VERSION_TABLE not in inspect(database).get_table_names()
+
+
+def test_a_changed_column_is_described_with_both_values(database):
+    if database.dialect.name == "sqlite":
+        pytest.skip("SQLite can't change a column")
+    _load_release(database)
+    change = (
+        "ALTER COLUMN team TYPE VARCHAR(40), ALTER COLUMN team SET NOT NULL"
+        if database.dialect.name == "postgresql"
+        else "MODIFY team VARCHAR(40) NOT NULL"
+    )
+    with database.begin() as connection:
+        connection.exec_driver_sql(f"ALTER TABLE users {change}")
+
+    with pytest.raises(migrate.MigrationError) as error:
+        migrate.ensure_schema(database, auto=True)
+
+    message = str(error.value)
+    assert "modify_nullable users team from NOT NULL to NULL" in message
+    assert re.search(
+        r"modify_type users team from VARCHAR\(40\).* to VARCHAR\(100\)", message
+    )
+
+
+def test_the_command_says_why_the_database_refused(
+    database, monkeypatch, tmp_path, capsys
+):
+    migrate.ensure_schema(database, auto=True)
+    _add_test_revision(
+        monkeypatch,
+        tmp_path,
+        "\n    op.execute(sa.text('SELECT * FROM missing_table WHERE :p = :p')"
+        ".bindparams(p='a secret'))\n",
+    )
+    monkeypatch.setattr(migrate, "engine", database)
+
+    assert migrate.main() == 1
+
+    printed = capsys.readouterr().err
+    assert "missing_table" in printed
+    assert "a secret" not in printed
 
 
 def test_another_applications_revision_is_not_the_gateways(database):
@@ -372,13 +415,11 @@ def test_a_table_in_another_character_set(database, caplog):
     if dialect not in ("mysql", "mariadb"):
         pytest.skip("needs MySQL or MariaDB")
     _load_release(database)
+    # This table has TEXT columns, which the fix makes MEDIUMTEXT.
+    convert = "ALTER TABLE mcp_catalog CONVERT TO CHARACTER SET"
     with database.begin() as connection:
-        connection.exec_driver_sql(
-            "ALTER TABLE users CONVERT TO CHARACTER SET latin1 COLLATE latin1_swedish_ci"
-        )
-    fix = (
-        "ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-    )
+        connection.exec_driver_sql(f"{convert} latin1 COLLATE latin1_swedish_ci")
+    fix = f"{convert} utf8mb4 COLLATE utf8mb4_unicode_ci"
 
     if dialect == "mysql":
         with pytest.raises(migrate.MigrationError, match=fix):

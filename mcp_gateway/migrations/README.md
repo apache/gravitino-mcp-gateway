@@ -42,6 +42,9 @@ candidate for data preservation and compatibility with every supported database.
 For changes that need backfills or special handling, edit the generated
 `upgrade()` and `downgrade()` functions before testing.
 
+On SQLite, changing or dropping a column rebuilds its table, which loses any index
+on an expression, such as `lower(email)`. Create it again in the revision.
+
 Then format the file, which Alembic doesn't do, and remove any import it doesn't
 use. CI checks revisions with black, isort and pylint, like the rest of the code.
 

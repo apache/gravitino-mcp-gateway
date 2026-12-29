@@ -31,7 +31,8 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
-from sqlalchemy import Index, inspect, text
+from sqlalchemy import Index, Text, inspect, text
+from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
@@ -67,10 +68,22 @@ def alembic_config() -> Config:
     return Config(str(Path(__file__).with_name("migrations") / "alembic.ini"))
 
 
+def _value(value) -> str:
+    """A column's type, nullability or default, as SQL has it."""
+    if isinstance(value, bool):
+        return "NULL" if value else "NOT NULL"
+    return str(getattr(value, "arg", value))
+
+
 def _describe(difference) -> str:
     """Name an Alembic autogenerate difference, such as "remove_column users x"."""
-    # A column's differences come as a list of tuples about that one column.
-    kind, *args = difference[0] if isinstance(difference, list) else difference
+    if isinstance(difference, list):
+        # A column's differences come as a list of tuples about that one column.
+        return "; ".join(map(_describe, difference))
+    kind, *args = difference
+    if kind.startswith("modify_"):
+        _schema, table, column, _existing, actual, expected = args
+        return f"{kind} {table} {column} from {_value(actual)} to {_value(expected)}"
     names = []
     for arg in args:
         if isinstance(arg, (Constraint, Index)):
@@ -80,6 +93,29 @@ def _describe(difference) -> str:
         else:
             names.append(arg if isinstance(arg, str) else getattr(arg, "name", None))
     return " ".join([kind, *(n for n in names if isinstance(n, str))])
+
+
+def _compare_type(_context, _column, _expected_column, actual, expected):
+    """Accept a TEXT column that MySQL widened, and leave the rest to Alembic.
+
+    CONVERT TO CHARACTER SET makes TEXT columns MEDIUMTEXT when the new character
+    set needs more bytes. They hold everything that a TEXT column does.
+    """
+    if isinstance(expected, Text) and isinstance(actual, (MEDIUMTEXT, LONGTEXT)):
+        return False
+    return None
+
+
+@contextmanager
+def _without_autogenerate_logs() -> Iterator[None]:
+    """Hide Alembic's "Detected removed index" for an index that is kept."""
+    alembic_logger = logging.getLogger("alembic.autogenerate")
+    level = alembic_logger.level
+    alembic_logger.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        alembic_logger.setLevel(level)
 
 
 def _is_extra_index(difference) -> bool:
@@ -144,14 +180,15 @@ def _check_legacy_schema(connection: Connection) -> bool:
         connection,
         opts={
             "version_table": VERSION_TABLE,
-            "compare_type": True,
+            "compare_type": _compare_type,
             "compare_server_default": True,
             "include_name": lambda name, kind, _parents: (
                 kind != "table" or name in expected
             ),
         },
     )
-    differences = compare_metadata(context, v010_baseline.metadata)
+    with _without_autogenerate_logs():
+        differences = compare_metadata(context, v010_baseline.metadata)
     extra_indexes = [d for d in differences if _is_extra_index(d)]
     if extra_indexes:
         logger.warning(
@@ -335,6 +372,16 @@ def ensure_schema(database: Engine, *, auto: bool) -> None:
             logger.info("Gateway database is at revision %s", head)
 
 
+def _reason(error: SQLAlchemyError) -> str:
+    """What the database driver said, without the statement or its parameters."""
+    cause = getattr(error, "orig", None)
+    details = cause.args[0] if cause is not None and cause.args else None
+    if isinstance(details, dict):
+        # pg8000 gives all fields of PostgreSQL's reply; M is the message.
+        cause = details.get("M", cause)
+    return f"{type(error).__name__}: {cause}" if cause else type(error).__name__
+
+
 def main() -> int:
     """Apply pending revisions as a one-off deployment step."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -345,8 +392,9 @@ def main() -> int:
         return 1
     except SQLAlchemyError as exc:
         print(
-            f"Database migration failed ({type(exc).__name__}). "
-            "Check the database connection, migration user's permissions, and server logs.",
+            f"Database migration failed. {_reason(exc)}\n"
+            "Check the database connection, the migration user's permissions, and that "
+            "no gateway process is using the database.",
             file=sys.stderr,
         )
         return 1

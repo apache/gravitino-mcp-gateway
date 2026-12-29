@@ -255,7 +255,9 @@ Follow these steps to upgrade an existing 0.1.0 or later deployment.
    The command records a matching 0.1.0 schema in the table `mcp_gateway_alembic_version`,
    preserves its rows, and then applies any newer revisions. It keeps indexes that you added,
    with a warning, unless they are unique. If the schema differs from 0.1.0 in another way, the
-   command changes nothing and lists the differences: fix those, then run it again.
+   command changes nothing and lists the differences: fix those, then run it again. With a
+   `mariadb://` URL, 0.1.0 left its tables' character set to the database, so the command only warns
+   about one other than utf8mb4, and gives the statements that change it.
 3. After the command succeeds, start the target release with `DATABASE_MIGRATION_MODE=verify`
    and check `/health`. With several replicas or workers, use `verify` for every gateway process.
 
@@ -292,7 +294,8 @@ docker run --rm --env-file gateway.env \
 ```
 
 If a migration fails, keep the gateway stopped and inspect the error. On SQLite and PostgreSQL, the
-failed migration is rolled back and the database is left as it was. MySQL and MariaDB commit each
+failed migration is rolled back and the gateway's tables are left as they were, so you can fix the
+cause and run it again. MySQL and MariaDB commit each
 schema change as it runs, so a failed migration can leave the database partially changed: restore the
 verified backup before retrying or restarting the previous release.
 
