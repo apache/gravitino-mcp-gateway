@@ -560,6 +560,7 @@ def get_usage_report(  # pylint: disable=too-many-locals
     minutes: Optional[int] = Query(default=None, ge=0, le=MAX_MINUTES),
     service: Optional[str] = None,
     tool_name: Optional[str] = None,
+    client_id: Optional[str] = None,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     limit: int = Query(default=100, ge=1, le=USAGE_GROUP_LIMIT),
@@ -591,6 +592,7 @@ def get_usage_report(  # pylint: disable=too-many-locals
         _filtered_logs(
             db,
             pinned_user_id,
+            client_id=client_id,
             service=service,
             tool_name=tool_name,
             start_date=period_start,

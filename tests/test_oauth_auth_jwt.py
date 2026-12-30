@@ -287,17 +287,26 @@ async def test_eks_token_leaves_client_id_empty_on_request(
     assert request.state.client_id is None
 
 
-async def test_google_sa_token_with_azp_matching_sub_leaves_client_id_empty(
-    db_session, service_account, sa_credentials, trusted_jwks
+@pytest.mark.parametrize(
+    "issuer, expected",
+    [
+        # Google names the account itself; elsewhere it can be an OAuth client.
+        ("https://accounts.google.com", None),
+        (ISSUER, "113954321098765432109"),
+    ],
+)
+async def test_only_googles_own_id_for_a_service_account_is_not_a_client(
+    db_session, service_account, sa_credentials, trusted_jwks, issuer, expected
 ):
     sa_credentials()
-    token = _sign(_sa_claims(sub="113954321098765432109", azp="113954321098765432109"))
+    own_id = "113954321098765432109"
+    token = _sign(_sa_claims(iss=issuer, sub=own_id, azp=own_id))
     request = make_starlette_request(WORKLOAD_HEADERS)
 
     user = await _validate_oidc_jwt(token, db_session, request)
 
     assert user.id == service_account.id
-    assert request.state.client_id is None
+    assert request.state.client_id == expected
 
 
 @pytest.mark.parametrize(
