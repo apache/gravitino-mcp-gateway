@@ -52,6 +52,8 @@ _SECRET_KEY = re.compile(
     r"pass(word|wd)?|secret|token|authorization|api[_-]?key|credential", re.I
 )
 CANCELLED = "The client disconnected before the call finished"
+# Reserved method stored for administrative changes, never valid from MCP callers.
+ADMIN_AUDIT_METHOD = "admin"
 
 
 def tool_call_failure(response_data: dict) -> Optional[str]:
@@ -89,6 +91,15 @@ def _fit(column: str, value: Any) -> Optional[str]:
         return None
     length = AuditLog.__table__.c[column].type.length or ERROR_MESSAGE_LENGTH
     return str(value)[:length]
+
+
+def is_reserved_audit_method(method: str) -> bool:
+    """Whether ``method`` matches ADMIN_AUDIT_METHOD before or after column truncation."""
+    fitted = _fit("method", method) or ""
+    return ADMIN_AUDIT_METHOD in (
+        method.strip().lower(),
+        fitted.strip().lower(),
+    )
 
 
 def _redacted(value: Any, depth: int = 0) -> Any:
@@ -351,7 +362,7 @@ def record_admin_change(  # pylint: disable=too-many-arguments
         username=admin.username,
         service=_fit("service", service),
         tool_name=_fit("tool_name", action),
-        method="admin",
+        method=ADMIN_AUDIT_METHOD,
         request_params=_bounded(_redacted(changes)),
         status="success",
         duration_ms=0,

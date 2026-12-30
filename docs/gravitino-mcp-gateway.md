@@ -364,6 +364,23 @@ response, so admins can read them. Arguments whose names look like secrets, such
 characters are kept as their first 1,000, with the original's size and SHA-256. The gateway deletes
 calls older than `AUDIT_RETENTION_DAYS`, 90 days by default.
 
+`GET /api/v1/audit/analytics/summary` gives a period's calls, success rate, average duration and most
+used servers and tools; an admin also sees who made the calls.
+`GET /api/v1/audit/analytics/usage?group_by=user|server|tool` lists the same period's forwarded
+server calls, errors, error rate and latency for each group, ordered by calls and capped by `limit`,
+100 by default (refused `unauthorized` requests and admin changes are excluded, while forwarded
+requests that returned errors count; explicit `start_date`/`end_date` ranges may span at most 90
+days). Its p50 and p95 durations use nearest-rank over the latest 5,000 timed calls of the period,
+because the databases the gateway supports have no percentile function in common;
+`percentile_sample` reports how many calls they cover. As with the log, each person sees their own
+calls and an admin sees everyone's. An admin can list the grants on servers requiring approval that
+no one has used lately with `GET /api/v1/audit/analytics/unused-grants?days=30` (open servers are
+excluded): each entry gives its `granted_at` and its last forwarded request, or none. Refused
+(`unauthorized`) requests and admin changes do not count as usage, while forwarded requests that
+returned errors do. `last_call_at` covers only the audit history retained in the database
+(`AUDIT_RETENTION_DAYS`), and requesting a window longer than a nonzero `AUDIT_RETENTION_DAYS` is
+rejected.
+
 ### Keep the audit log in files
 
 With `AUDIT_LOG_DIR` set, the gateway also writes each record to a file in that directory as it

@@ -42,7 +42,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import VERSION
-from ..audit import CANCELLED, AuditLogger, log_refusal, tool_call_failure
+from ..audit import (
+    ADMIN_AUDIT_METHOD,
+    CANCELLED,
+    AuditLogger,
+    is_reserved_audit_method,
+    log_refusal,
+    tool_call_failure,
+)
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..gateway_keys import mint_gateway_jwt
@@ -111,12 +118,18 @@ def _invalid_request(body: Any) -> Optional[str]:
     """
     if not isinstance(body, dict):
         return "the body must be one JSON-RPC message"
-    if "method" in body and not isinstance(body["method"], str):
-        return "method must be a string"
+    if "method" in body:
+        method = body["method"]
+        if not isinstance(method, str):
+            return "method must be a string"
+        if is_reserved_audit_method(method):
+            return f"method '{ADMIN_AUDIT_METHOD}' is reserved"
+    else:
+        method = None
     params = body.get("params", {})
     if not isinstance(params, dict):
         return "params must be an object"
-    if body.get("method") == "tools/call" and not isinstance(params.get("name"), str):
+    if method == "tools/call" and not isinstance(params.get("name"), str):
         return "tools/call needs the tool's name"
     return None
 
