@@ -18,7 +18,8 @@
 """
 Shared pytest fixtures for MCP Gateway test suite.
 Uses an in-memory SQLite database so tests are fully isolated, or the empty
-PostgreSQL database that MCP_GATEWAY_TEST_DATABASE_URL names.
+PostgreSQL database that MCP_GATEWAY_TEST_DATABASE_URL names. The migration tests
+create databases next to it, so its user needs CREATEDB.
 """
 
 import asyncio
@@ -72,6 +73,7 @@ os.environ.update(
     }
 )
 for _name in (
+    "DATABASE_MIGRATION_MODE",
     "OIDC_DISCOVERY_URL",
     "OIDC_JWKS_URI",
     "GRAVITINO_URI",
@@ -95,11 +97,12 @@ from mcp_gateway.database import (
     Base,
     SessionLocal,
     create_database_engine,
-    create_tables,
     engine,
     get_db,
 )
 from mcp_gateway.main import app
+from mcp_gateway.migrate import ensure_schema
+from mcp_gateway.migrations import VERSION_TABLE
 from mcp_gateway.models import MCPCatalog, MCPUserPermission, User
 from mcp_gateway.oauth_auth import get_user_from_bearer_token
 
@@ -125,10 +128,17 @@ def fixture_server_engine():
         yield None
         return
     server_engine = create_database_engine(TEST_DATABASE_URL)
-    create_tables(server_engine)
+    ensure_schema(server_engine, auto=True)
     yield server_engine
-    Base.metadata.drop_all(bind=server_engine)
+    drop_schema(server_engine)
     server_engine.dispose()
+
+
+def drop_schema(server_engine) -> None:
+    """Leave the test server's database as empty as it was."""
+    Base.metadata.drop_all(bind=server_engine)
+    with server_engine.begin() as connection:
+        connection.execute(text(f"DROP TABLE IF EXISTS {VERSION_TABLE}"))
 
 
 def _empty_tables(server_engine) -> None:
@@ -159,11 +169,9 @@ def fixture_no_upstream_sessions(monkeypatch):
     monkeypatch.setattr(mcp_upstream, "_upstream_sessions", {})
 
 
-@pytest.fixture(scope="function", name="db_engine")
-def fixture_db_engine(_server_engine):
+def _memory_engine():
     """
-    Create a fresh in-memory SQLite engine for each test, or empty the tables
-    of the test server's database.
+    An in-memory SQLite engine.
 
     StaticPool is required for sqlite:///:memory: so that
     *all* connection checkouts from the pool reuse the same
@@ -171,23 +179,43 @@ def fixture_db_engine(_server_engine):
     connection back to the pool; on the next checkout SQLAlchemy
     might open a brand-new :memory: DB that has no tables at all.
     """
-    if _server_engine is not None:
-        _empty_tables(_server_engine)
-        SessionLocal.configure(bind=_server_engine)
-        yield _server_engine
-        SessionLocal.configure(bind=engine)
-        return
-    test_engine = create_engine(
+    return create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(bind=test_engine)
+
+
+@pytest.fixture(scope="session", name="migrated_database")
+def fixture_migrated_database():
+    """A database migrated once to the bundled head, which each test copies."""
+    template = _memory_engine()
+    ensure_schema(template, auto=True)
+    with template.connect() as connection:
+        yield connection.connection.driver_connection
+    template.dispose()
+
+
+@pytest.fixture(scope="function", name="db_engine")
+def fixture_db_engine(monkeypatch, _server_engine, migrated_database):
+    """
+    Create a fresh in-memory SQLite engine for each test, or empty the tables
+    of the test server's database.
+    """
+    if _server_engine is not None:
+        _empty_tables(_server_engine)
+        test_engine = _server_engine
+    else:
+        test_engine = _memory_engine()
+        with test_engine.connect() as connection:
+            migrated_database.backup(connection.connection.driver_connection)
     # The app's own sessions, such as its background tasks', use it too.
+    monkeypatch.setattr(main, "engine", test_engine)
     SessionLocal.configure(bind=test_engine)
     yield test_engine
     SessionLocal.configure(bind=engine)
-    Base.metadata.drop_all(bind=test_engine)
+    if test_engine is not _server_engine:
+        test_engine.dispose()
 
 
 @pytest.fixture(scope="function", name="db_session")

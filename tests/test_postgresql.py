@@ -22,23 +22,16 @@ The ones that need a server run when MCP_GATEWAY_TEST_DATABASE_URL names one.
 
 import socket
 import ssl
-import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from mcp_gateway import database
 from mcp_gateway.audit import AuditLogger
-from mcp_gateway.database import (
-    Base,
-    _postgresql_tls_args,
-    create_database_engine,
-    create_tables,
-)
+from mcp_gateway.database import _postgresql_tls_args, create_database_engine
 from mcp_gateway.models import AuditLog, OAuthToken, User
 
 from .conftest import TEST_DATABASE_URL
@@ -210,56 +203,6 @@ def test_a_time_with_a_zone_is_compared_as_utc(client, db_session, admin_user, a
             for start in (at - minute, at + minute)
         ]
         assert found == [1, 0], zone
-
-
-@needs_server
-def test_replicas_that_start_together_all_start(db_engine):
-    Base.metadata.drop_all(bind=db_engine)
-    replicas = [create_database_engine(TEST_DATABASE_URL) for _ in range(6)]
-
-    with ThreadPoolExecutor(len(replicas)) as pool:
-        list(pool.map(create_tables, replicas))
-
-    with db_engine.connect() as connection:
-        assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 0
-    for replica in replicas:
-        replica.dispose()
-
-
-def _default_to_repeatable_read(dbapi_connection, _record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("SET default_transaction_isolation = 'repeatable read'")
-    cursor.close()
-    dbapi_connection.commit()
-
-
-@needs_server
-def test_a_replica_sees_the_tables_that_another_made_while_it_waited(db_engine):
-    """Also in a database where a transaction keeps the view it starts with."""
-    Base.metadata.drop_all(bind=db_engine)
-    waiting = text("SELECT count(*) FROM pg_locks WHERE NOT granted")
-    first, second = (create_database_engine(TEST_DATABASE_URL) for _ in range(2))
-    # For this replica's connections only, so that the database keeps its setting.
-    event.listen(second, "connect", _default_to_repeatable_read)
-    try:
-        with ThreadPoolExecutor(1) as pool, first.begin() as connection:
-            connection.execute(
-                text("SELECT pg_advisory_xact_lock(:lock)"),
-                # pylint: disable-next=protected-access
-                {"lock": database._CREATE_TABLES_LOCK},
-            )
-            replica = pool.submit(create_tables, second)
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                with db_engine.connect() as observer:
-                    if observer.execute(waiting).scalar():
-                        break
-            Base.metadata.create_all(bind=connection)
-            connection.commit()
-            replica.result(timeout=10)
-    finally:
-        first.dispose()
-        second.dispose()
 
 
 @needs_server

@@ -21,18 +21,22 @@ Database configuration and session management
 
 import json
 import socket
+import sqlite3
 import ssl
+import time
 from typing import Any, Optional
+from uuid import uuid4
 
-from sqlalchemy import URL, Engine, create_engine, event, make_url, text
+from sqlalchemy import URL, Engine, create_engine, event, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from .config import settings
 from .json_safe import json_safe, text_safe
 
-# Held while a replica creates the tables in PostgreSQL. Any fixed number does.
-_CREATE_TABLES_LOCK = 4703913276504197
+# As long as SQLite waits for the lock of a file by default.
+_MEMORY_LOCK_TIMEOUT_SECONDS = 5
 
 
 def _with_utf8mb4(url: str) -> str:
@@ -147,6 +151,50 @@ def _handle_pg8000_error(context) -> Optional[Exception]:
     return None
 
 
+def _wait_for_locks(execute, statement, parameters) -> bool:
+    """Execute a statement once the other sessions release their locks.
+
+    With a shared cache, SQLite fails at once instead of waiting as it does for a file.
+    """
+    deadline = time.monotonic() + _MEMORY_LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            execute(statement, parameters)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
+def _create_memory_engine(url: URL, options: dict[str, Any]) -> Engine:
+    """An engine for a SQLite database in memory, which its connections share.
+
+    An unnamed one belongs to a single connection, so that sessions in different
+    threads would each have an empty database, or share one transaction.
+    """
+    # SQLite's "memdb" databases would make a new connection wait for a writer, even to
+    # run the health check.
+    url = url.set(database=f"file:/gateway-{uuid4().hex}").update_query_dict(
+        {"mode": "memory", "cache": "shared", "uri": "true"}
+    )
+    database = create_engine(url, poolclass=QueuePool, **options)
+
+    @event.listens_for(database, "do_execute")
+    def _execute(cursor, statement, parameters, _context):
+        return _wait_for_locks(cursor.execute, statement, parameters)
+
+    @event.listens_for(database, "do_executemany")
+    def _executemany(cursor, statement, parameters, _context):
+        return _wait_for_locks(cursor.executemany, statement, parameters)
+
+    # The database lasts until its last connection closes, and the pool may close its own.
+    arguments, keywords = database.dialect.create_connect_args(database.url)
+    keeper = sqlite3.connect(*arguments, **{**keywords, "check_same_thread": False})
+    event.listen(database, "engine_disposed", lambda _engine: keeper.close())
+    return database
+
+
 def create_database_engine(database_url: str) -> Engine:
     """An engine for a DATABASE_URL, with the pool and TLS settings it needs."""
     url = make_url(database_url)
@@ -154,7 +202,10 @@ def create_database_engine(database_url: str) -> Engine:
     # SQLAlchemy's query logging stays off.
     options = {"pool_pre_ping": True, "echo": False, "json_serializer": _to_json}
     if backend == "sqlite":
-        return create_engine(url, connect_args={"check_same_thread": False}, **options)
+        options["connect_args"] = {"check_same_thread": False}
+        if url.database in (None, "", ":memory:"):
+            return _create_memory_engine(url, options)
+        return create_engine(url, **options)
 
     options.update(
         {
@@ -196,10 +247,14 @@ SessionLocal = sessionmaker(  # pylint: disable=invalid-name
     autocommit=False, autoflush=False, expire_on_commit=False, bind=engine
 )
 
-# MySQL tables hold any Unicode text. Other databases ignore mysql_ options.
+# MySQL and MariaDB tables hold any Unicode text. SQLAlchemy reads the mysql_
+# options for a mysql:// URL and the mariadb_ options for a mariadb:// URL; other
+# databases ignore both.
 MYSQL_TABLE_OPTIONS = {
     "mysql_charset": "utf8mb4",
     "mysql_collate": "utf8mb4_unicode_ci",
+    "mariadb_charset": "utf8mb4",
+    "mariadb_collate": "utf8mb4_unicode_ci",
 }
 
 
@@ -210,25 +265,6 @@ class Base(DeclarativeBase):  # pylint: disable=too-few-public-methods
     """
 
     __table_args__ = MYSQL_TABLE_OPTIONS
-
-
-def create_tables(bind: Engine) -> None:
-    """Create the tables that don't exist yet.
-
-    In PostgreSQL, replicas that start together would fail on each other's
-    half-created tables, so one creates them while the others wait. Whatever the
-    database's default isolation, those then see the tables that the first made.
-    """
-    postgresql = bind.dialect.name == "postgresql"
-    if postgresql:
-        bind = bind.execution_options(isolation_level="READ COMMITTED")
-    with bind.begin() as connection:
-        if postgresql:
-            connection.execute(
-                text("SELECT pg_advisory_xact_lock(:lock)"),
-                {"lock": _CREATE_TABLES_LOCK},
-            )
-        Base.metadata.create_all(bind=connection)
 
 
 def get_db():

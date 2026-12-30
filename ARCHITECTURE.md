@@ -147,7 +147,8 @@ see their own. Prometheus metrics are served at `/metrics`.
 ## Storage
 
 The gateway uses SQLAlchemy with SQLite (the default), MySQL or PostgreSQL.
-Tables are created at startup:
+Alembic revisions in `mcp_gateway/migrations/` create and change the tables. They
+run at startup or, by default in production, with `python -m mcp_gateway.migrate`:
 
 | Table | Holds |
 |---|---|

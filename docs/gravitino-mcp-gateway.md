@@ -61,11 +61,16 @@ person's own token, or one exchanged for Gravitino, so each call runs as that pe
 
 Run the gateway's image from Docker Hub. To install it from PyPI and run it without Docker, follow
 the [README](https://github.com/apache/gravitino-mcp-gateway/blob/main/README.md).
+Run the one-off migration in [Database setup and upgrades](#database-setup-and-upgrades) before
+starting the production gateway for the first time or deploying a new release. Replace `<release>`
+with the release you deploy, the same one in both commands. The migration command comes with the
+releases after 0.1.0.
 
 ```shell
 docker run -d -p 8000:8000 --env-file gateway.env \
   -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
-  apache/gravitino-mcp-gateway:latest
+  -v gateway-data:/opt/mcp-gateway/data \
+  apache/gravitino-mcp-gateway:<release>
 ```
 
 The gateway reads its settings from environment variables, here from `gateway.env`:
@@ -112,6 +117,7 @@ The main settings are:
 | `GRAVITINO_MCP_AUDIENCE` | The audience Gravitino expects, when it differs from `JWT_AUDIENCE` and the gateway must exchange tokens. With `TOKEN_EXCHANGE_STYLE=entra_obo`, the default scope is `{audience}/.default` (no forced `api://` prefix). Set the catalog `oauth_scopes` or an `api://…` audience when Entra must issue that claim shape. |
 | `CORS_ALLOWED_ORIGINS` | Origins that may call the gateway's API from a browser. Comma-separated. |
 | `DATABASE_URL` | The database. MySQL and PostgreSQL connections use TLS: `DATABASE_SSL_MODE` is `REQUIRED` by default, which doesn't check the server's certificate; `VERIFY_CA` and `VERIFY_IDENTITY` do, and `DISABLED` turns TLS off. Each replica keeps up to `DATABASE_POOL_SIZE` connections open and opens `DATABASE_MAX_OVERFLOW` more when busy, 10 each by default. |
+| `DATABASE_MIGRATION_MODE` | `verify` requires the installed release's schema revision before startup and is the default in production. `auto` applies pending migrations at startup and is the default outside production. In `auto` mode, replicas that start together take a lock in MySQL, MariaDB or PostgreSQL, so only one migrates. SQLite serves one gateway process. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
 | `MCP_TOOL_FILTERS` | The tools each MCP server exposes. See [Tool filters](#tool-filters). |
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
@@ -133,7 +139,7 @@ encryption key, or with `UPSTREAM_TLS_VERIFY=false`, and it doesn't serve its AP
 Browsers on the allowed origins call the API with tokens, never with the gateway's cookies.
 Also:
 
-- Run a release of the image, such as `apache/gravitino-mcp-gateway:0.1.0`, rather than `latest`,
+- Run a release of the image, `apache/gravitino-mcp-gateway:<release>`, rather than `latest`,
   and the same release on every replica.
 - Keep `JWT_SECRET_KEY`, the encryption key and the signing key stable and secret, and give every
   replica the same ones and the same MySQL or PostgreSQL database. Generate an encryption key with
@@ -164,7 +170,8 @@ REVOKE CONNECT ON DATABASE mcp_gateway FROM PUBLIC;
 PostgreSQL lets every user connect to a new database, so revoke `CONNECT` on Gravitino's database
 from `PUBLIC` too, after granting it to Gravitino's own user.
 
-Then point the gateway at it. The gateway creates its tables when it starts:
+Then point the gateway at it, and create its tables with the migration command in
+[Database setup and upgrades](#database-setup-and-upgrades):
 
 ```text
 DATABASE_URL=postgresql://mcp_gateway:<password>@postgresql.example.com:5432/mcp_gateway
@@ -227,6 +234,73 @@ USER_ID_CLAIM=preferred_username
 Pick a claim that people cannot change themselves. The names can still differ from Gravitino's if
 Gravitino also maps principals (`principalMapper`), or if another account already has the name,
 in which case the gateway names the person by their email.
+
+## Database setup and upgrades
+
+For a new deployment, point `DATABASE_URL` at an empty MySQL, MariaDB or PostgreSQL database, which
+must already exist, or at a persistent SQLite file. Run the migration command from the release you
+will deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
+It first ships in the release after 0.1.0, so the 0.1.0 package and image don't have it.
+
+Outside production, `DATABASE_MIGRATION_MODE` is `auto` by default: the gateway creates its tables,
+and applies a new release's migrations, when it starts. Back up a database that you want to keep
+before starting a new release.
+
+Follow these steps to upgrade an existing 0.1.0 or later deployment.
+
+1. Stop **all** gateway processes that use the database. Don't upgrade replica by replica: a
+   replica of the previous release may not work with the new schema, and refuses to start if it
+   doesn't know the database's revision. Back up the database, or the SQLite file, and verify
+   that the backup can be restored. Keep the existing token encryption key so the new release can
+   read stored tokens.
+2. Run **one** migration job from the target release with schema modification privileges. Use the
+   same database and configuration as the gateway, including the same SQLite file or volume.
+   The command records a matching 0.1.0 schema in the table `mcp_gateway_alembic_version`,
+   preserves its rows, and then applies any newer revisions. It keeps indexes that you added,
+   with a warning, unless they are unique. If the schema differs from 0.1.0 in another way, the
+   command changes nothing and lists the differences: fix those, then run it again. With a
+   `mariadb+pymysql://` URL, 0.1.0 left its tables' character set to the database, so the command
+   only warns about one other than utf8mb4, and gives the statements that change it.
+3. After the command succeeds, start the target release with `DATABASE_MIGRATION_MODE=verify`
+   and check `/health`. With several replicas or workers, use `verify` for every gateway process.
+
+To go back to the previous release, stop all gateway processes and restore the backup from step 1.
+The previous release can't undo the migration, and refuses to start on a newer revision that it
+doesn't know. Version 0.1.0 doesn't check the revision, but needs the backup too. What the gateway
+stored after the upgrade is lost.
+
+On PostgreSQL, the migration holds a session lock, so connect it to the server directly, not through
+a pooler that shares sessions between transactions.
+
+With a PyPI install, activate the environment for the target release. Use the same `.env` file
+or exported variables as the gateway. If the SQLite path is relative, use the gateway's working
+directory when running the command.
+
+```sh
+python -m mcp_gateway.migrate
+DATABASE_MIGRATION_MODE=verify uvicorn mcp_gateway.main:app
+```
+
+With Docker, use the same image tag and mounts for the migration and the gateway. Name the release
+you are upgrading to, not `latest`, which can be an older image that Docker already has. In this example,
+`gateway-data` is the volume that holds the SQLite database. Use your existing volume or bind mount
+when upgrading an installation. If 0.1.0 wrote SQLite into the container's writable layer, use
+`docker cp` to copy `/opt/mcp-gateway/data/` out of the stopped container before removing it.
+Mount the copied directory at `/opt/mcp-gateway/data` for both the migration job and the gateway.
+
+```sh
+docker run --rm --env-file gateway.env \
+  -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
+  -v gateway-data:/opt/mcp-gateway/data \
+  --entrypoint /opt/mcp-gateway/.venv/bin/python \
+  apache/gravitino-mcp-gateway:<release> -m mcp_gateway.migrate
+```
+
+If a migration fails, keep the gateway stopped and inspect the error. On SQLite and PostgreSQL, the
+failed migration is rolled back and the gateway's tables are left as they were, so you can fix the
+cause and run it again. MySQL and MariaDB commit each
+schema change as it runs, so a failed migration can leave the database partially changed: restore the
+verified backup before retrying or restarting the previous release.
 
 ## Register MCP servers
 
@@ -609,5 +683,3 @@ The gateway uses Slack only when these settings are set:
 - The gateway answers `initialize` itself and offers only tools, so clients don't see a server's
   prompts or resources.
 - The CLI's proxy doesn't start at login on Windows.
-- The database schema is created at startup but not migrated between releases: a release that
-  changes it needs a new database.
