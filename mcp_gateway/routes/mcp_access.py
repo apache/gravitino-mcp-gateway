@@ -454,7 +454,10 @@ def _permission_item(perm: MCPUserPermission) -> dict:
 def list_all_permissions(
     mcp_id: Optional[int] = None,
     expires_within_days: Optional[int] = Query(
-        None, ge=1, le=3650, description="Only grants expiring in the next N days"
+        None,
+        ge=1,
+        le=3650,
+        description="Only grants expiring in the next N days on servers requiring approval",
     ),
     page: int = _PAGE,
     page_size: int = _PAGE_SIZE,
@@ -472,6 +475,7 @@ def list_all_permissions(
     if expires_within_days is not None:
         now = datetime.utcnow()
         query = query.filter(
+            MCPUserPermission.mcp.has(requires_approval=True),
             MCPUserPermission.expires_at > now,
             MCPUserPermission.expires_at <= now + timedelta(days=expires_within_days),
         )

@@ -315,6 +315,27 @@ def test_admin_permissions_expiring_soon(client, db_session, admin_user, as_user
     assert client.get(PERMISSIONS).json()["total"] == 6
 
 
+def test_expiry_filter_excludes_grants_when_server_becomes_open(
+    client, db_session, regular_user, admin_user, as_user
+):
+    server = _mcp(db_session)
+    expiry = datetime.utcnow().replace(microsecond=0) + timedelta(days=1)
+    grant = _permission(db_session, regular_user, server, expires_at=expiry)
+    as_user(admin_user)
+    params = {"expires_within_days": 7}
+    assert client.get(PERMISSIONS, params=params).json()["total"] == 1
+
+    server.requires_approval = False
+    db_session.commit()
+
+    filtered = client.get(PERMISSIONS, params=params).json()
+    assert filtered["total"] == 0
+    assert filtered["items"] == []
+    (item,) = client.get(PERMISSIONS).json()["items"]
+    assert item["id"] == grant.id
+    assert item["expires_at"] == expiry.isoformat()
+
+
 def test_expiry_and_server_filters_apply_before_paging(
     client, db_session, admin_user, as_user
 ):

@@ -405,8 +405,9 @@ the first decision counts.
 
 `GET /api/v1/mcp-access/admin/permissions` lists who has access, paged the same way. Add
 `?expires_within_days=7` to list only grants expiring in the next seven days, including the exact
-cutoff. The filter accepts 1 to 3650 days, excludes expired and permanent grants, and works with
-`mcp_id` to narrow the list to one server.
+cutoff. The filter accepts 1 to 3650 days and works with `mcp_id` to narrow the list to one server.
+It excludes expired and permanent grants. Grants on open servers never expire, even if they still
+have an expiry date from when the server required approval.
 
 `DELETE /api/v1/mcp-access/admin/permissions/<permission ID>` takes access away. On an open server,
 revoking does nothing lasting: anyone may use it, and the gateway grants access again at the next call.
