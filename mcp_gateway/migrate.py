@@ -188,25 +188,63 @@ def _check_character_sets(connection: Connection) -> None:
         )
 
 
-def _has_check_constraint(connection: Connection, table: Table) -> bool:
-    """Whether a table has a CHECK constraint, of which 0.1.0 created none."""
-    if connection.dialect.name == "sqlite":
-        # SQLAlchemy finds them with a pattern that depends on how the DDL is laid out.
-        ddl = connection.execute(
-            text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+def _sqlite_ddl_problems(connection: Connection, table: Table) -> list[str]:
+    """Describe the constraints that only the text of SQLite's DDL shows reliably."""
+    ddl = connection.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+        {"name": table.name},
+    ).scalar_one()
+    ddl = _SQLITE_QUOTED.sub(" ", ddl)
+    problems = []
+    if re.search(r"\bCHECK\s*\(", ddl, re.I):
+        problems.append(f"{table.name} has a CHECK constraint")
+    # REPLACE deletes the row that is there, and IGNORE drops the new one silently.
+    policies = re.findall(r"\bON\s+CONFLICT\s+(?!ABORT\b)(\w+)", ddl, re.I)
+    problems += [
+        f"{table.name} has a constraint with ON CONFLICT {policy.upper()}"
+        for policy in policies
+    ]
+    return problems
+
+
+def _constraint_problems(connection: Connection, table: Table) -> list[str]:
+    """Describe the CHECK constraints, and the JSON columns that hold any text.
+
+    0.1.0 created no CHECK constraints, but MariaDB has no JSON type: it adds one to
+    each JSON column by itself. Alembic takes LONGTEXT for JSON in both databases.
+    """
+    dialect = connection.dialect
+    if dialect.name == "sqlite":
+        return _sqlite_ddl_problems(connection, table)
+    is_mariadb = dialect.name in _MYSQL_DIALECTS and dialect.is_mariadb
+    inspector = inspect(connection)
+    if is_mariadb:
+        # SQLAlchemy leaves out those that belong to a column.
+        checks = connection.execute(
+            text(
+                "SELECT check_clause FROM information_schema.check_constraints "
+                "WHERE constraint_schema = DATABASE() AND table_name = :name"
+            ),
             {"name": table.name},
-        ).scalar_one()
-        return bool(re.search(r"\bCHECK\s*\(", _SQLITE_QUOTED.sub(" ", ddl), re.I))
-    # MariaDB adds one to each JSON column by itself.
-    own = {
-        f"json_valid({column.name})"
-        for column in table.columns
-        if isinstance(column.type, JSON)
-    }
-    return any(
-        check["sqltext"].replace("`", "") not in own
-        for check in inspect(connection).get_check_constraints(table.name)
-    )
+        ).scalars()
+        checks = {check.replace("`", "").lower() for check in checks}
+    else:
+        checks = {
+            check["sqltext"] for check in inspector.get_check_constraints(table.name)
+        }
+    json_columns = [c.name for c in table.columns if isinstance(c.type, JSON)]
+    if is_mariadb:
+        own = {f"json_valid({name})": name for name in json_columns}
+        not_json = [name for check, name in own.items() if check not in checks]
+        checks -= own.keys()
+    else:
+        types = {c["name"]: c["type"] for c in inspector.get_columns(table.name)}
+        not_json = [n for n in json_columns if not isinstance(types[n], JSON)]
+    problems = [f"{table.name} has a CHECK constraint"] if checks else []
+    return problems + [
+        f"{table.name}.{name} is not a JSON column, and may hold other text"
+        for name in not_json
+    ]
 
 
 def _sqlite_index_problem(connection: Connection, index) -> str | None:
@@ -320,8 +358,7 @@ def _check_what_alembic_skips(connection: Connection) -> None:
             problems.append(
                 f"the primary key of {name} does not number new rows by itself"
             )
-        if _has_check_constraint(connection, table):
-            problems.append(f"{name} has a CHECK constraint")
+        problems += _constraint_problems(connection, table)
         problems += [
             f"{name} has a UNIQUE constraint on ({columns})"
             for columns in _extra_unique_columns(connection, table)

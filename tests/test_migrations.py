@@ -394,6 +394,33 @@ def test_a_check_constraint_is_a_difference_to_fix(database):
     assert "audit_logs has a CHECK constraint" in _refusal(database)
 
 
+def test_a_check_constraint_of_a_column_is_a_difference_to_fix(database):
+    """MariaDB lists it apart from the table's."""
+    if database.dialect.name not in ("mysql", "mariadb"):
+        pytest.skip("needs MySQL or MariaDB")
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            "ALTER TABLE audit_logs MODIFY duration_ms INTEGER CHECK (duration_ms > 0)"
+        )
+    assert "audit_logs has a CHECK constraint" in _refusal(database)
+
+
+def test_a_json_column_that_holds_any_text_is_a_difference_to_fix(database):
+    """Reading a row whose text is not JSON would fail."""
+    if database.dialect.name not in ("mysql", "mariadb"):
+        pytest.skip("needs MySQL or MariaDB")
+    _load_release(database)
+    change = "ALTER TABLE audit_logs MODIFY request_params"
+    with database.begin() as connection:
+        connection.exec_driver_sql(f"{change} LONGTEXT")
+    assert "audit_logs.request_params is not a JSON column" in _refusal(database)
+
+    with database.begin() as connection:
+        connection.exec_driver_sql(f"{change} JSON")
+    migrate.ensure_schema(database, auto=True)
+
+
 @pytest.mark.parametrize(
     "old, new, problem",
     [
@@ -412,9 +439,21 @@ def test_a_check_constraint_is_a_difference_to_fix(database):
             "PRIMARY KEY (id), CHECK/* it */(service <> '')",
             "audit_logs has a CHECK constraint",
         ),
+        (
+            "PRIMARY KEY (id)",
+            "PRIMARY KEY (id) on conflict\nreplace",
+            "audit_logs has a constraint with ON CONFLICT REPLACE",
+        ),
+        (
+            "service VARCHAR(100) NOT NULL",
+            "service VARCHAR(100) NOT NULL ON CONFLICT IGNORE",
+            "audit_logs has a constraint with ON CONFLICT IGNORE",
+        ),
     ],
 )
-def test_unnamed_sqlite_constraints_are_differences_to_fix(tmp_path, old, new, problem):
+def test_sqlite_constraints_in_the_ddl_are_differences_to_fix(
+    tmp_path, old, new, problem
+):
     engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
     try:
         _load_release(engine)
@@ -701,30 +740,27 @@ def test_sessions_in_memory_do_not_share_a_transaction():
         other.dispose()
 
 
-def test_sessions_in_memory_wait_for_each_other():
+@pytest.mark.parametrize("names", [["b"], ["b", "c"]], ids=["one", "batch"])
+def test_sessions_in_memory_wait_for_each_other(names):
     engine = create_database_engine("sqlite:///:memory:")
     insert = "INSERT INTO users (username, email) VALUES (:name, :name)"
 
-    def add(session, *names):
-        session.execute(text(insert), [{"name": name} for name in names])
-
     def add_in_another_session():
         with Session(engine) as session:
-            add(session, "b")
-            add(session, "c", "d")
+            session.execute(text(insert), [{"name": name} for name in names])
             session.commit()
 
     try:
         migrate.ensure_schema(engine, auto=True)
         with ThreadPoolExecutor(1) as pool, Session(engine) as owner:
-            add(owner, "a")
+            owner.execute(text(insert), {"name": "a"})
             waiting = pool.submit(add_in_another_session)
             time.sleep(0.3)
             assert not waiting.done()
             owner.commit()
             waiting.result(timeout=5)
-            names = owner.execute(text("SELECT username FROM users ORDER BY id"))
-            assert names.scalars().all() == ["a", "b", "c", "d"]
+            added = owner.execute(text("SELECT username FROM users ORDER BY id"))
+            assert added.scalars().all() == ["a", *names]
     finally:
         engine.dispose()
 
@@ -738,16 +774,24 @@ def test_processes_that_migrate_together_all_succeed(database):
     }
     if database.dialect.name in ("mysql", "mariadb"):
         environment["DATABASE_SSL_MODE"] = "PREFERRED"
-    processes = [
-        subprocess.Popen(  # pylint: disable=consider-using-with
-            [sys.executable, "-m", "mcp_gateway.migrate"],
-            env=environment,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(4)
-    ]
-    errors = [process.communicate(timeout=60)[1] for process in processes]
+    processes = []
+    try:
+        for _ in range(4):
+            processes.append(
+                subprocess.Popen(  # pylint: disable=consider-using-with
+                    [sys.executable, "-m", "mcp_gateway.migrate"],
+                    env=environment,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        errors = [process.communicate(timeout=60)[1] for process in processes]
+    finally:
+        # One that is stuck would keep the database from being dropped.
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
     assert [process.returncode for process in processes] == [0] * 4, errors
     assert sum("Recording the existing" in error for error in errors) == 1

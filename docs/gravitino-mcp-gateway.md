@@ -256,8 +256,8 @@ Follow these steps to upgrade an existing 0.1.0 or later deployment.
    preserves its rows, and then applies any newer revisions. It keeps indexes that you added,
    with a warning, unless they are unique. If the schema differs from 0.1.0 in another way, the
    command changes nothing and lists the differences: fix those, then run it again. With a
-   `mariadb://` URL, 0.1.0 left its tables' character set to the database, so the command only warns
-   about one other than utf8mb4, and gives the statements that change it.
+   `mariadb+pymysql://` URL, 0.1.0 left its tables' character set to the database, so the command
+   only warns about one other than utf8mb4, and gives the statements that change it.
 3. After the command succeeds, start the target release with `DATABASE_MIGRATION_MODE=verify`
    and check `/health`. With several replicas or workers, use `verify` for every gateway process.
 
