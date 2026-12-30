@@ -62,13 +62,15 @@ person's own token, or one exchanged for Gravitino, so each call runs as that pe
 Run the gateway's image from Docker Hub. To install it from PyPI and run it without Docker, follow
 the [README](https://github.com/apache/gravitino-mcp-gateway/blob/main/README.md).
 Run the one-off migration in [Database setup and upgrades](#database-setup-and-upgrades) before
-starting the production gateway for the first time or deploying a new release.
+starting the production gateway for the first time or deploying a new release. Replace `<release>`
+with the release you deploy, the same one in both commands. The migration command comes with the
+releases after 0.1.0.
 
 ```shell
 docker run -d -p 8000:8000 --env-file gateway.env \
   -v "$PWD/signing-key.pem:/etc/mcp-gateway/signing-key.pem:ro" \
   -v gateway-data:/opt/mcp-gateway/data \
-  apache/gravitino-mcp-gateway:latest
+  apache/gravitino-mcp-gateway:<release>
 ```
 
 The gateway reads its settings from environment variables, here from `gateway.env`:
@@ -137,7 +139,7 @@ encryption key, or with `UPSTREAM_TLS_VERIFY=false`, and it doesn't serve its AP
 Browsers on the allowed origins call the API with tokens, never with the gateway's cookies.
 Also:
 
-- Run a release of the image, such as `apache/gravitino-mcp-gateway:0.1.0`, rather than `latest`,
+- Run a release of the image, `apache/gravitino-mcp-gateway:<release>`, rather than `latest`,
   and the same release on every replica.
 - Keep `JWT_SECRET_KEY`, the encryption key and the signing key stable and secret, and give every
   replica the same ones and the same MySQL or PostgreSQL database. Generate an encryption key with
@@ -238,6 +240,7 @@ in which case the gateway names the person by their email.
 For a new deployment, point `DATABASE_URL` at an empty MySQL, MariaDB or PostgreSQL database, which
 must already exist, or at a persistent SQLite file. Run the migration command from the release you
 will deploy, then start the gateway. The command uses the gateway's database URL and TLS settings.
+It first ships in the release after 0.1.0, so the 0.1.0 package and image don't have it.
 
 Outside production, `DATABASE_MIGRATION_MODE` is `auto` by default: the gateway creates its tables,
 and applies a new release's migrations, when it starts. Back up a database that you want to keep

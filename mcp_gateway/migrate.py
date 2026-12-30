@@ -227,7 +227,8 @@ def _constraint_problems(connection: Connection, table: Table) -> list[str]:
             ),
             {"name": table.name},
         ).scalars()
-        checks = {check.replace("`", "").lower() for check in checks}
+        # Names have double quotes when the connection's sql_mode is ANSI_QUOTES.
+        checks = {re.sub('[`"]', "", check).lower() for check in checks}
     else:
         checks = {
             check["sqltext"] for check in inspector.get_check_constraints(table.name)

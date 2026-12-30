@@ -238,6 +238,24 @@ def test_release_database_upgrades_through_pending_revision(
         ).one() == (34, 12, "success")
 
 
+def test_release_database_upgrades_with_ansi_quotes(database, monkeypatch, tmp_path):
+    """The database then quotes the names that it reports in another way."""
+    if database.dialect.name not in ("mysql", "mariadb"):
+        pytest.skip("needs MySQL or MariaDB")
+    _load_release(database)
+    _add_test_revision(monkeypatch, tmp_path)
+    url = database.url.update_query_dict({"sql_mode": "ANSI_QUOTES"})
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            mode = connection.exec_driver_sql("SELECT @@sql_mode").scalar_one()
+            assert mode == "ANSI_QUOTES"
+        migrate.ensure_schema(engine, auto=True)
+        migrate.ensure_schema(engine, auto=False)
+    finally:
+        engine.dispose()
+
+
 def test_failed_sqlite_revision_leaves_no_partial_changes(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
     try:

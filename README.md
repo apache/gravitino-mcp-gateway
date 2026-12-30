@@ -134,7 +134,8 @@ upgrades the tables at startup. In production, it only checks them: run
 `python -m mcp_gateway.migrate` once, with the gateway's configuration, before
 starting a new deployment. To upgrade an existing one, stop every gateway process,
 back up the database, run the command once from the new release, and then start the
-new release. Going back to the previous release needs that backup. See
+new release. Going back to the previous release needs that backup. Version 0.1.0
+doesn't have the command. See
 [database setup and upgrades](https://github.com/apache/gravitino-mcp-gateway/blob/main/docs/gravitino-mcp-gateway.md#database-setup-and-upgrades).
 
 The token encryption key can also come from a file (`TOKEN_ENCRYPTION_KEY_FILE`)
