@@ -453,6 +453,9 @@ def _permission_item(perm: MCPUserPermission) -> dict:
 @router.get("/admin/permissions")
 def list_all_permissions(
     mcp_id: Optional[int] = None,
+    expires_within_days: Optional[int] = Query(
+        None, ge=1, le=3650, description="Only grants expiring in the next N days"
+    ),
     page: int = _PAGE,
     page_size: int = _PAGE_SIZE,
     db: Session = Depends(get_db),
@@ -466,6 +469,12 @@ def list_all_permissions(
     )
     if mcp_id is not None:
         query = query.filter(MCPUserPermission.mcp_id == mcp_id)
+    if expires_within_days is not None:
+        now = datetime.utcnow()
+        query = query.filter(
+            MCPUserPermission.expires_at > now,
+            MCPUserPermission.expires_at <= now + timedelta(days=expires_within_days),
+        )
     query = query.order_by(MCPUserPermission.granted_at.desc())
     return _page(query, page, page_size, _permission_item)
 

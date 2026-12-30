@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -212,6 +213,7 @@ def test_my_permissions_shows_only_mine_for_servers_that_still_exist(
         ("get", "/api/v1/mcp-access/admin/pending"),
         ("get", "/api/v1/mcp-access/admin/all"),
         ("get", PERMISSIONS),
+        ("get", f"{PERMISSIONS}?expires_within_days=7"),
         ("delete", f"{PERMISSIONS}/1"),
     ],
 )
@@ -287,6 +289,68 @@ def test_admin_permissions_lists_granter_and_expiry_and_filters_by_server(
     )
     assert item["granted_by"] == admin_user.username
     assert item["expires_at"] == expires.isoformat()
+
+
+def test_admin_permissions_expiring_soon(client, db_session, admin_user, as_user):
+    now = datetime(2026, 1, 1, 12)
+    end = now + timedelta(days=7)
+    second = timedelta(seconds=1)
+    server = _mcp(db_session)
+    for name, expiry in [
+        ("permanent", None),
+        ("expired", now - second),
+        ("now", now),
+        ("soon", now + second),
+        ("last", end),
+        ("later", end + second),
+    ]:
+        _permission(db_session, _user(db_session, name), server, expires_at=expiry)
+    as_user(admin_user)
+
+    with patch.object(mcp_access, "datetime") as clock:
+        clock.utcnow.return_value = now
+        body = client.get(PERMISSIONS, params={"expires_within_days": 7}).json()
+
+    assert {item["username"] for item in body["items"]} == {"soon", "last"}
+    assert client.get(PERMISSIONS).json()["total"] == 6
+
+
+def test_expiry_and_server_filters_apply_before_paging(
+    client, db_session, admin_user, as_user
+):
+    server = _mcp(db_session)
+    expiry = datetime.utcnow() + timedelta(days=1)
+    for days, name in enumerate(("newer", "older"), start=1):
+        _permission(
+            db_session,
+            _user(db_session, name),
+            server,
+            expires_at=expiry,
+            granted_at=datetime.utcnow() - timedelta(days=days),
+        )
+    _permission(db_session, _user(db_session, "permanent"), server)
+    _permission(db_session, admin_user, _mcp(db_session, "other"), expires_at=expiry)
+    as_user(admin_user)
+
+    params = {"mcp_id": server.id, "expires_within_days": 2, "page_size": 1}
+    body = client.get(PERMISSIONS, params=params).json()
+
+    assert body["total"] == 2
+    assert len(body["items"]) == 1
+    assert body["items"][0]["username"] == "newer"
+    params["page"] = 2
+    assert (
+        client.get(PERMISSIONS, params=params).json()["items"][0]["username"] == "older"
+    )
+
+
+@pytest.mark.parametrize("days", [0, -1, 3651])
+def test_invalid_expiry_window(client, admin_user, as_user, days):
+    as_user(admin_user)
+
+    assert (
+        client.get(PERMISSIONS, params={"expires_within_days": days}).status_code == 422
+    )
 
 
 @pytest.mark.parametrize(

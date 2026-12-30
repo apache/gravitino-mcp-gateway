@@ -401,10 +401,15 @@ curl -X POST https://mcp-gateway.example.com/api/v1/mcp-access/admin/review/42 \
 `expires_in_days`, from 1 to 3650, grants access for a while; without it, access doesn't expire.
 `admin_notes` explains a decision: a person who is denied sees it in
 `GET /api/v1/mcp-access/my-requests`, and can ask again. When two admins review the same request, only
-the first decision counts. `GET /api/v1/mcp-access/admin/permissions` lists who has access, paged the
-same way, and `DELETE /api/v1/mcp-access/admin/permissions/<permission ID>` takes it away. On an open
-server, revoking does nothing lasting: anyone may use it, and the gateway grants access again at the
-next call.
+the first decision counts.
+
+`GET /api/v1/mcp-access/admin/permissions` lists who has access, paged the same way. Add
+`?expires_within_days=7` to list only grants expiring in the next seven days, including the exact
+cutoff. The filter accepts 1 to 3650 days, excludes expired and permanent grants, and works with
+`mcp_id` to narrow the list to one server.
+
+`DELETE /api/v1/mcp-access/admin/permissions/<permission ID>` takes access away. On an open server,
+revoking does nothing lasting: anyone may use it, and the gateway grants access again at the next call.
 
 ## Read the audit log
 
