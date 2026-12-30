@@ -81,7 +81,7 @@ def tool_call_failure(response_data: dict) -> Optional[str]:
     return " ".join(texts)[:FAILURE_LENGTH] or "The tool reported an error"
 
 
-def _fit(column: str, value: Any) -> Optional[str]:
+def fit_column(column: str, value: Any) -> Optional[str]:
     """``value`` as text that fits its AuditLog column.
 
     Callers and MCP servers choose these values, and MySQL refuses one that
@@ -91,6 +91,9 @@ def _fit(column: str, value: Any) -> Optional[str]:
         return None
     length = AuditLog.__table__.c[column].type.length or ERROR_MESSAGE_LENGTH
     return str(value)[:length]
+
+
+_fit = fit_column
 
 
 def is_reserved_audit_method(method: str) -> bool:
@@ -169,6 +172,7 @@ class AuditLogger:
         duration_ms: Optional[int] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        client_id: Optional[str] = None,
         metric_name: Optional[str] = None,
     ) -> AuditLog:
         """
@@ -189,6 +193,7 @@ class AuditLogger:
             duration_ms: Request duration in milliseconds
             ip_address: Client IP address
             user_agent: Client user agent
+            client_id: OAuth client ID from the verified token, if any
             metric_name: Label for the call in metrics, when the tool name is
                 chosen by the caller and would grow the label set without bound
 
@@ -204,6 +209,7 @@ class AuditLogger:
         audit_log = AuditLog(
             user_id=user.id,
             username=user.username,
+            client_id=_fit("client_id", client_id),
             service=_fit("service", service),
             tool_name=tool_name,
             method=method,
@@ -258,9 +264,11 @@ class AuditLogger:
         ip_address = None
         user_agent = None
         request_headers = None
+        client_id = None
         if request:
             ip_address = request.client.host if request.client else None
             user_agent = request.headers.get("user-agent")
+            client_id = getattr(request.state, "client_id", None)
             request_headers = get_workload_forward_headers(request)
             # Empty dict means "no workload headers"; store NULL in audit (humans get {} from getter for **kwargs)
             if not request_headers:
@@ -274,6 +282,7 @@ class AuditLogger:
             "request_headers": request_headers,
             "ip_address": ip_address,
             "user_agent": user_agent,
+            "client_id": client_id,
             "metric_name": metric_name,
         }
         try:
@@ -337,6 +346,7 @@ async def log_refusal(  # pylint: disable=too-many-arguments
         request_headers=get_workload_forward_headers(request) or None,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
+        client_id=getattr(request.state, "client_id", None),
         response_data=None,
         status="unauthorized",
         error_message=reason,
@@ -360,6 +370,7 @@ def record_admin_change(  # pylint: disable=too-many-arguments
     audit_log = AuditLog(
         user_id=admin.id,
         username=admin.username,
+        client_id=_fit("client_id", getattr(request.state, "client_id", None)),
         service=_fit("service", service),
         tool_name=_fit("tool_name", action),
         method=ADMIN_AUDIT_METHOD,

@@ -52,6 +52,7 @@ _EKS_ISSUER = re.compile(
 JWT_LEEWAY_SECONDS = 60
 # Google service accounts' emails.
 _WORKLOAD_EMAIL_DOMAIN = ".gserviceaccount.com"
+_GOOGLE_ISSUER = "https://accounts.google.com"
 # https://login.microsoftonline.com/<tenant>/v2.0
 _ENTRA_ISSUER = re.compile(r"^https://login\.microsoftonline\.com/([^/]+)/v2\.0/?$")
 
@@ -470,6 +471,17 @@ async def _validate_oidc_jwt(
         return None
 
 
+def _oauth_client_id(claims: dict) -> Optional[str]:
+    """The OAuth client ID in ``claims`` (appid, azp, client_id or cid), or None."""
+    client_id = (
+        claims.get("appid")  # Entra ID
+        or claims.get("azp")
+        or claims.get("client_id")
+        or claims.get("cid")  # Okta
+    )
+    return client_id if isinstance(client_id, str) and client_id else None
+
+
 def _triage(token: str) -> Optional[tuple]:
     """A token's unverified claims, issuer, EKS cluster ID and client, or None."""
     try:
@@ -481,16 +493,7 @@ def _triage(token: str) -> Optional[tuple]:
         return None
     cluster_id = _extract_eks_iss_id(issuer)
     # EKS tokens name the workload in sub; other providers name the client.
-    client_id = (
-        claims.get("sub")
-        if cluster_id
-        else (
-            claims.get("appid")  # Entra ID
-            or claims.get("azp")
-            or claims.get("client_id")
-            or claims.get("cid")  # Okta
-        )
-    )
+    client_id = claims.get("sub") if cluster_id else _oauth_client_id(claims)
     if not client_id:
         return None
     return claims, issuer, cluster_id, client_id
@@ -534,6 +537,13 @@ async def _validate_service_account_jwt(  # pylint: disable=too-many-arguments
     _require_service_account_workload_headers(request)
     # Its workload headers are forwarded to MCP servers and written to the audit log.
     request.state.is_service_account = True
+    # Google SA ID tokens set both sub and azp to the service account's own ID,
+    # not an OAuth client; EKS tokens set sub to the workload. Other issuers can
+    # name a real client in both.
+    client_id = None if cluster_id is not None else _oauth_client_id(decoded)
+    if issuer == _GOOGLE_ISSUER and client_id == decoded.get("sub"):
+        client_id = None
+    request.state.client_id = client_id
     logger.info("Service account %s authenticated", service_account.username)
     return service_account
 
@@ -711,6 +721,7 @@ async def _validate_human_user_jwt(
 
     if request:
         request.state.bearer_token = token  # For token exchange.
+        request.state.client_id = _oauth_client_id(decoded)
     logger.debug("%s authenticated", user.email)
     return user
 

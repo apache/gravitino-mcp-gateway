@@ -209,6 +209,19 @@ def test_the_usage_report_lists_the_most_used_groups_only(
     assert [row["key"] for row in rows] == ["busy"]
 
 
+def test_the_usage_report_can_be_narrowed_to_a_client(
+    client, db_session, regular_user, as_user
+):
+    _log(db_session, regular_user, service="from-a", client_id="agent-a")
+    _log(db_session, regular_user, service="from-b", client_id="agent-b")
+    _log(db_session, regular_user, service="legacy", client_id=None)
+    as_user(regular_user)
+
+    rows = _usage_rows(client, {"group_by": "server", "client_id": "agent-a"})
+
+    assert [row["key"] for row in rows] == ["from-a"]
+
+
 def test_the_usage_report_refuses_an_unknown_grouping(client, regular_user, as_user):
     as_user(regular_user)
 

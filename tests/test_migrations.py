@@ -53,7 +53,7 @@ from mcp_gateway.config import settings
 from mcp_gateway.database import create_database_engine
 from mcp_gateway.migrations import VERSION_TABLE
 from mcp_gateway.migrations.versions import v010_baseline
-from mcp_gateway.models import Base
+from mcp_gateway.models import AuditLog, Base
 
 from .conftest import TEST_DATABASE_URL
 
@@ -899,3 +899,36 @@ def test_a_lock_that_cannot_be_released_is_not_returned_to_the_pool(dialect):
     with migrate._exclusive(connection):  # pylint: disable=protected-access
         connection.execute.side_effect = OperationalError("SELECT", {}, Exception())
     connection.invalidate.assert_called_once()
+
+
+def test_0_1_0_audit_rows_keep_empty_client_id_after_upgrade(database):
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, username, email, team) "
+            "VALUES (12, 'alice', 'alice@example.com', 'data')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO audit_logs "
+            "(id, user_id, username, service, tool_name, method, status) "
+            "VALUES (34, 12, 'alice', 'catalog', 'list', 'tools/call', 'success')"
+        )
+
+    migrate.ensure_schema(database, auto=True)
+    migrate.ensure_schema(database, auto=False)
+
+    with database.connect() as connection:
+        rows = connection.exec_driver_sql(
+            "SELECT id, username, service, tool_name, client_id FROM audit_logs"
+        ).all()
+        assert rows == [(34, "alice", "catalog", "list", None)]
+
+
+def test_client_id_column_uses_binary_collation_on_mysql_and_mariadb():
+    # pylint: disable=import-outside-toplevel
+    from sqlalchemy.dialects.mysql.base import MySQLDialect
+    from sqlalchemy.dialects.mysql.mariadb import MariaDBDialect
+
+    client_id_type = AuditLog.__table__.c.client_id.type
+    for dialect in (MySQLDialect(), MariaDBDialect()):
+        assert "COLLATE utf8mb4_bin" in client_id_type.compile(dialect=dialect)
