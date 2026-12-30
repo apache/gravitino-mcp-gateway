@@ -31,15 +31,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import jwt as pyjwt
 import pytest
+from fastapi import Request
 from sqlalchemy.exc import IntegrityError
 
 from mcp_gateway.audit import CANCELLED
 from mcp_gateway.config import settings
+from mcp_gateway.main import app
 from mcp_gateway.models import (
     AuditLog,
     MCPCatalog,
     MCPUserPermission,
 )
+from mcp_gateway.oauth_auth import get_user_from_bearer_token
 from mcp_gateway.routes import mcp_server
 from tests.mcp_utils import (
     INVALID,
@@ -768,10 +771,6 @@ def test_a_tool_call_keeps_the_verified_oauth_client_id(
     client, regular_user, _connected, mcp_entry, db_session, upstream, monkeypatch
 ):
     """Streamed tools/call bypasses track_tool_call and must still persist client_id."""
-    from fastapi import Request
-
-    from mcp_gateway.main import app
-    from mcp_gateway.oauth_auth import get_user_from_bearer_token
 
     async def _auth_with_client(request: Request):
         request.state.client_id = "proxy-agent-1"
@@ -801,8 +800,6 @@ async def test_a_cancelled_stream_persists_the_verified_oauth_client_id(
 
     upstream(_never_returns)
     monkeypatch.setattr(mcp_server.asyncio, "wait", _still_waiting)
-    monkeypatch.setattr(mcp_server, "SessionLocal", lambda: db_session)
-    monkeypatch.setattr(db_session, "close", lambda: None)
 
     request = make_starlette_request(method="POST", path="/mcp/trino")
     request.state.client_id = "proxy-agent-1"
