@@ -73,6 +73,7 @@ os.environ.update(
     }
 )
 for _name in (
+    "DATABASE_MIGRATION_MODE",
     "OIDC_DISCOVERY_URL",
     "OIDC_JWKS_URI",
     "GRAVITINO_URI",

@@ -23,6 +23,7 @@ import json
 import socket
 import sqlite3
 import ssl
+import time
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -33,6 +34,9 @@ from sqlalchemy.pool import QueuePool
 
 from .config import settings
 from .json_safe import json_safe, text_safe
+
+# As long as SQLite waits for the lock of a file by default.
+_MEMORY_LOCK_TIMEOUT_SECONDS = 5
 
 
 def _with_utf8mb4(url: str) -> str:
@@ -147,23 +151,43 @@ def _handle_pg8000_error(context) -> Optional[Exception]:
     return None
 
 
+def _wait_for_locks(execute, statement, parameters) -> bool:
+    """Execute a statement once the other sessions release their locks.
+
+    With a shared cache, SQLite fails at once instead of waiting as it does for a file.
+    """
+    deadline = time.monotonic() + _MEMORY_LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            execute(statement, parameters)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
 def _create_memory_engine(url: URL, options: dict[str, Any]) -> Engine:
     """An engine for a SQLite database in memory, which its connections share.
 
     An unnamed one belongs to a single connection, so that sessions in different
     threads would each have an empty database, or share one transaction.
     """
-    # Connections to a "memdb" database wait for each other's locks, as they do for a
-    # file. SQLite before 3.36 can't share one, and its shared cache fails at once.
-    shared = (
-        {"vfs": "memdb"}
-        if sqlite3.sqlite_version_info >= (3, 36)
-        else {"mode": "memory", "cache": "shared"}
-    )
+    # SQLite's "memdb" databases would make a new connection wait for a writer, even to
+    # run the health check.
     url = url.set(database=f"file:/gateway-{uuid4().hex}").update_query_dict(
-        {**shared, "uri": "true"}
+        {"mode": "memory", "cache": "shared", "uri": "true"}
     )
     database = create_engine(url, poolclass=QueuePool, **options)
+
+    @event.listens_for(database, "do_execute")
+    def _execute(cursor, statement, parameters, _context):
+        return _wait_for_locks(cursor.execute, statement, parameters)
+
+    @event.listens_for(database, "do_executemany")
+    def _executemany(cursor, statement, parameters, _context):
+        return _wait_for_locks(cursor.executemany, statement, parameters)
+
     # The database lasts until its last connection closes, and the pool may close its own.
     arguments, keywords = database.dialect.create_connect_args(database.url)
     keeper = sqlite3.connect(*arguments, **{**keywords, "check_same_thread": False})

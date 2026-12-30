@@ -20,7 +20,6 @@
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -469,6 +468,40 @@ def test_a_unique_index_on_an_expression_is_a_difference_to_fix(database):
     assert "my_lower" in _refusal(database)
 
 
+def _recreate_username_index(database, columns):
+    with database.begin() as connection:
+        on = " ON users" if database.dialect.name in ("mysql", "mariadb") else ""
+        connection.exec_driver_sql(f"DROP INDEX ix_users_username{on}")
+        connection.exec_driver_sql(
+            f"CREATE UNIQUE INDEX ix_users_username ON users {columns}"
+        )
+
+
+def test_a_unique_index_that_compares_other_values_is_a_difference_to_fix(database):
+    """It has the right name and column, but allows or refuses other rows."""
+    columns, problem = {
+        "sqlite": ("(username) WHERE is_active", "covers only some rows"),
+        "postgresql": ("(username) WHERE is_active", "covers only some rows"),
+    }.get(database.dialect.name, ("(username(4))", "covers only a prefix of username"))
+    _load_release(database)
+    _recreate_username_index(database, columns)
+    assert f"ix_users_username of users {problem}" in _refusal(database)
+
+    _recreate_username_index(database, "(username)")
+    migrate.ensure_schema(database, auto=True)
+
+
+def test_a_sqlite_unique_index_with_a_collation_is_a_difference_to_fix(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'gateway.db'}")
+    try:
+        _load_release(engine)
+        _recreate_username_index(engine, "(username COLLATE NOCASE)")
+        problem = "ix_users_username of users compares with the collation NOCASE"
+        assert problem in _refusal(engine)
+    finally:
+        engine.dispose()
+
+
 def test_a_changed_column_is_described_with_both_values(database):
     if database.dialect.name == "sqlite":
         pytest.skip("SQLite can't change a column")
@@ -550,6 +583,30 @@ def test_a_table_in_another_character_set(database, caplog):
     assert (fix in caplog.text) == (dialect == "mariadb")
 
 
+@pytest.mark.parametrize(
+    "override",
+    ["CHARACTER SET utf8mb3", "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"],
+)
+def test_a_column_in_another_character_set_is_a_difference_to_fix(database, override):
+    """The table's own character set doesn't show it."""
+    if database.dialect.name not in ("mysql", "mariadb"):
+        pytest.skip("needs MySQL or MariaDB")
+    _load_release(database)
+    with database.begin() as connection:
+        connection.exec_driver_sql(
+            f"ALTER TABLE mcp_catalog MODIFY icon VARCHAR(50) {override}"
+        )
+    fix = (
+        "ALTER TABLE mcp_catalog CONVERT TO CHARACTER SET utf8mb4 "
+        "COLLATE utf8mb4_unicode_ci"
+    )
+    assert fix in _refusal(database)
+
+    with database.begin() as connection:
+        connection.exec_driver_sql(fix)
+    migrate.ensure_schema(database, auto=True)
+
+
 def test_a_generated_revision_applies_and_passes_lint(database, monkeypatch, tmp_path):
     config, scripts = _copy_revisions(monkeypatch, tmp_path)
     migrate.ensure_schema(database, auto=True)
@@ -611,9 +668,7 @@ def test_autogeneration_leaves_other_applications_tables(
     assert re.findall(r"drop_table\('(\w+)'\)", upgrade) == ["their_table"]
 
 
-@pytest.mark.parametrize("version", [sqlite3.sqlite_version_info, (3, 35, 0)])
-def test_sessions_in_memory_do_not_share_a_transaction(monkeypatch, version):
-    monkeypatch.setattr(sqlite3, "sqlite_version_info", version)
+def test_sessions_in_memory_do_not_share_a_transaction():
     engine = create_database_engine("sqlite:///:memory:")
     other = create_database_engine("sqlite:///:memory:")
     insert = text("INSERT INTO users (username, email) VALUES ('a', 'a@example.com')")
@@ -630,11 +685,12 @@ def test_sessions_in_memory_do_not_share_a_transaction(monkeypatch, version):
             pool.submit(migrate.ensure_schema, engine, auto=True).result()
             with Session(engine) as owner:
                 owner.execute(insert)
-                pool.submit(finish_another_session, "commit").result()
+                # As the health check does, while a new connection opens for it.
+                pool.submit(finish_another_session, "commit").result(timeout=2)
                 owner.rollback()
                 assert owner.execute(count).scalar_one() == 0
                 owner.execute(insert)
-                pool.submit(finish_another_session, "rollback").result()
+                pool.submit(finish_another_session, "rollback").result(timeout=2)
                 owner.commit()
             engine.pool.dispose()
             with Session(engine) as session:
@@ -643,6 +699,34 @@ def test_sessions_in_memory_do_not_share_a_transaction(monkeypatch, version):
     finally:
         engine.dispose()
         other.dispose()
+
+
+def test_sessions_in_memory_wait_for_each_other():
+    engine = create_database_engine("sqlite:///:memory:")
+    insert = "INSERT INTO users (username, email) VALUES (:name, :name)"
+
+    def add(session, *names):
+        session.execute(text(insert), [{"name": name} for name in names])
+
+    def add_in_another_session():
+        with Session(engine) as session:
+            add(session, "b")
+            add(session, "c", "d")
+            session.commit()
+
+    try:
+        migrate.ensure_schema(engine, auto=True)
+        with ThreadPoolExecutor(1) as pool, Session(engine) as owner:
+            add(owner, "a")
+            waiting = pool.submit(add_in_another_session)
+            time.sleep(0.3)
+            assert not waiting.done()
+            owner.commit()
+            waiting.result(timeout=5)
+            names = owner.execute(text("SELECT username FROM users ORDER BY id"))
+            assert names.scalars().all() == ["a", "b", "c", "d"]
+    finally:
+        engine.dispose()
 
 
 def test_processes_that_migrate_together_all_succeed(database):

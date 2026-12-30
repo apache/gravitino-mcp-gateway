@@ -35,7 +35,6 @@ from alembic.util import CommandError
 from sqlalchemy import JSON, Index, Table, Text, inspect, text
 from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.schema import Constraint, UniqueConstraint
 
@@ -129,39 +128,64 @@ def _is_extra_index(difference) -> bool:
     return difference[0] == "remove_index" and not difference[1].unique
 
 
-def _check_table_options(inspector: Inspector) -> None:
+def _column_character_sets(
+    connection: Connection, table: Table
+) -> set[tuple[str, str]]:
+    """The character sets and collations of a table's text columns in MySQL."""
+    rows = connection.execute(
+        text(
+            "SELECT column_name, character_set_name, collation_name "
+            "FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = :name "
+            "AND character_set_name IS NOT NULL"
+        ),
+        {"name": table.name},
+    )
+    # MariaDB gives JSON columns a collation of its own.
+    return {
+        (charset, collation)
+        for column, charset, collation in rows
+        if not isinstance(table.columns[column].type, JSON)
+    }
+
+
+def _check_character_sets(connection: Connection) -> None:
     """Compare what Alembic does not: MySQL's character sets and collations."""
-    dialect = inspector.dialect.name
+    dialect = connection.dialect.name
     if dialect not in _MYSQL_DIALECTS:
         return
-    fixes = []
+    inspector = inspect(connection)
+    fixes, defaults = [], []
     for name, table in v010_baseline.metadata.tables.items():
-        actual = inspector.get_table_options(name)
-        expected = table.dialect_options[dialect]
-        charset, collation = expected["charset"], expected["collate"]
-        if (
-            actual.get(f"{dialect}_default charset"),
-            actual.get(f"{dialect}_collate"),
-        ) != (charset, collation):
-            fixes.append(
-                f"ALTER TABLE {name} CONVERT TO CHARACTER SET {charset} "
-                f"COLLATE {collation}"
-            )
-    if not fixes:
-        return
-    if dialect == "mariadb":
+        options = inspector.get_table_options(name)
+        actual = (
+            options.get(f"{dialect}_default charset"),
+            options.get(f"{dialect}_collate"),
+        )
+        charset = table.dialect_options[dialect]["charset"]
+        collation = table.dialect_options[dialect]["collate"]
+        expected = (charset, collation)
+        # A column can have its own, which the table's do not show.
+        columns = _column_character_sets(connection, table)
+        if actual == expected and columns <= {expected}:
+            continue
         # With a mariadb:// URL, 0.1.0 itself left them to the database's defaults.
+        left_to_database = dialect == "mariadb" and columns <= {actual, expected}
+        (defaults if left_to_database else fixes).append(
+            f"ALTER TABLE {name} CONVERT TO CHARACTER SET {charset} COLLATE {collation}"
+        )
+    if fixes:
+        raise MigrationError(
+            "Unversioned gateway database differs from 0.1.0 in character sets or "
+            f"collations. Changes that would match it: {'; '.join(fixes)}. "
+            f"{_FIX_DIFFERENCES}"
+        )
+    if defaults:
         logger.warning(
             "Tables use the database's own character set or collation, and may not "
             "hold all Unicode text. To change them, stop the gateway and run: %s",
-            "; ".join(fixes),
+            "; ".join(defaults),
         )
-        return
-    raise MigrationError(
-        "Unversioned gateway database differs from 0.1.0 in character sets or "
-        f"collations. Changes that would match it: {'; '.join(fixes)}. "
-        f"{_FIX_DIFFERENCES}"
-    )
 
 
 def _has_check_constraint(connection: Connection, table: Table) -> bool:
@@ -185,25 +209,63 @@ def _has_check_constraint(connection: Connection, table: Table) -> bool:
     )
 
 
-def _unique_expression_indexes(connection: Connection, table: Table) -> list[str]:
-    """Name the unique indexes on expressions that SQLAlchemy leaves out."""
+def _sqlite_index_problem(connection: Connection, index) -> str | None:
+    """How a unique index of SQLite differs from one on plain columns."""
+    if index.partial:
+        return "covers only some rows"
+    parts = connection.execute(
+        text("SELECT cid, coll FROM pragma_index_xinfo(:name) WHERE key"),
+        {"name": index.name},
+    ).all()
+    if any(part.cid == -2 for part in parts):
+        return "is on an expression"
+    for part in parts:
+        if part.coll.upper() != "BINARY":
+            return f"compares with the collation {part.coll}"
+    return None
+
+
+def _unique_index_problems(connection: Connection, table: Table) -> list[str]:
+    """Describe the unique indexes that don't compare whole columns of every row.
+
+    Alembic compares their names and columns only, and SQLAlchemy leaves out most of
+    those on expressions.
+    """
     dialect = connection.dialect.name
+    problems = {}
     if dialect == "sqlite":
-        indexes = connection.exec_driver_sql(f"PRAGMA index_list({table.name})")
-        unique = [index.name for index in indexes if index.unique]
-        parts = text("SELECT 1 FROM pragma_index_xinfo(:name) WHERE cid = -2")
-        return [n for n in unique if connection.execute(parts, {"name": n}).first()]
-    if dialect in _MYSQL_DIALECTS:
+        for index in connection.exec_driver_sql(f"PRAGMA index_list({table.name})"):
+            if index.unique:
+                problems[index.name] = _sqlite_index_problem(connection, index)
+    elif dialect in _MYSQL_DIALECTS:
         rows = connection.exec_driver_sql(f"SHOW INDEX FROM {table.name}").mappings()
-        return sorted(
-            {
-                row["Key_name"]
-                for row in rows
-                if not int(row["Non_unique"]) and row["Column_name"] is None
-            }
+        for row in rows:
+            if int(row["Non_unique"]):
+                continue
+            if row["Column_name"] is None:
+                problems[row["Key_name"]] = "is on an expression"
+            elif row["Sub_part"] is not None:
+                problems[row["Key_name"]] = (
+                    f"covers only a prefix of {row['Column_name']}"
+                )
+    else:
+        # A concurrent build that failed leaves an index that isn't valid.
+        rows = connection.execute(
+            text(
+                "SELECT c.relname, i.indpred IS NOT NULL AS partial FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE i.indrelid = to_regclass(:name) AND i.indisunique "
+                "AND (i.indpred IS NOT NULL OR NOT i.indisvalid)"
+            ),
+            {"name": table.name},
         )
-    # Alembic compares PostgreSQL's.
-    return []
+        for name, partial in rows:
+            problems[name] = "covers only some rows" if partial else "is not valid"
+    return [
+        f"the unique index {name} of {table.name} {problem}"
+        for name, problem in problems.items()
+        if problem
+    ]
 
 
 def _extra_unique_columns(connection: Connection, table: Table) -> list[str]:
@@ -264,10 +326,7 @@ def _check_what_alembic_skips(connection: Connection) -> None:
             f"{name} has a UNIQUE constraint on ({columns})"
             for columns in _extra_unique_columns(connection, table)
         ]
-        problems += [
-            f"{name} has a unique index on an expression, {index}"
-            for index in _unique_expression_indexes(connection, table)
-        ]
+        problems += _unique_index_problems(connection, table)
     if problems:
         raise MigrationError(
             f"Unversioned gateway database differs from 0.1.0: {'; '.join(problems)}. "
@@ -321,7 +380,7 @@ def _check_legacy_schema(connection: Connection) -> bool:
         )
 
     _check_what_alembic_skips(connection)
-    _check_table_options(inspector)
+    _check_character_sets(connection)
     return True
 
 
