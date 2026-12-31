@@ -232,9 +232,9 @@ def _filtered_logs(
     if status:
         query = query.filter(AuditLog.status == status)
     if start_date:
-        query = query.filter(AuditLog.created_at >= start_date)
+        query = query.filter(AuditLog.created_at >= _utc_naive(start_date))
     if end_date:
-        query = query.filter(AuditLog.created_at <= end_date)
+        query = query.filter(AuditLog.created_at <= _utc_naive(end_date))
     return query
 
 
