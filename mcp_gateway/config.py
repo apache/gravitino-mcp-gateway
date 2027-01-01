@@ -247,6 +247,15 @@ class Settings(BaseSettings):
         default_factory=lambda: {"gravitino": ["get_", "list_", "load_", "metadata_"]}
     )
 
+    # Code mode: opt-in sandboxed JavaScript execution via a single run_code tool.
+    CODE_MODE_ENABLED: bool = False
+    CODE_MODE_TIMEOUT_SECONDS: float = Field(30.0, gt=0)
+    CODE_MODE_CPU_SECONDS: int = Field(5, ge=1)
+    CODE_MODE_MEMORY_MB: int = Field(64, ge=16)
+    CODE_MODE_MAX_TOOL_CALLS: int = Field(20, ge=1)
+    CODE_MODE_MAX_OUTPUT_BYTES: int = Field(1024 * 1024, ge=1024)
+    CODE_MODE_NODE_BIN: Optional[str] = None
+
     # Slack, off unless set. The webhook gets access requests and decisions.
     SLACK_WEBHOOK_URL: Optional[str] = None
     # The bot invites approved people to SLACK_CHANNEL_ID (scopes users:read,
