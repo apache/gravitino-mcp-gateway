@@ -50,6 +50,7 @@ from ..audit import (
     log_refusal,
     tool_call_failure,
 )
+from ..code_mode import RUN_CODE_TOOL_NAME
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..gateway_keys import mint_gateway_jwt
@@ -67,6 +68,7 @@ from ..oauth_auth import (
     get_user_from_bearer_token,
     get_workload_forward_headers,
 )
+from .mcp_code_mode import handle_code_mode
 from .mcp_upstream import (
     MCP_PROTOCOL_VERSION,
     ResponseTooLargeError,
@@ -583,7 +585,7 @@ async def _upstream_auth_headers(
 
 
 @router.post("/{service}")
-async def mcp_proxy(  # pylint: disable=too-many-return-statements
+async def mcp_proxy(  # pylint: disable=too-many-locals  # pylint: disable=too-many-return-statements
     service: str,
     request: Request,
     db: Session = Depends(get_db),
@@ -637,7 +639,13 @@ async def mcp_proxy(  # pylint: disable=too-many-return-statements
     try:
         _check_access(db, current_user, mcp)
         auth_headers = await _upstream_auth_headers(db, request, current_user, mcp)
-        if method == "tools/call" and not tool_allowed(service, params.get("name", "")):
+        if (
+            method == "tools/call"
+            and not (
+                settings.CODE_MODE_ENABLED and params.get("name") == RUN_CODE_TOOL_NAME
+            )
+            and not tool_allowed(service, params.get("name", ""))
+        ):
             raise _Refusal(
                 -32601,
                 f"Tool '{params.get('name', '')}' is not available on {service}.",
@@ -668,6 +676,22 @@ async def mcp_proxy(  # pylint: disable=too-many-return-statements
     )
     if upstream_sid:
         auth_headers["Mcp-Session-Id"] = upstream_sid
+
+    if settings.CODE_MODE_ENABLED and (
+        method == "tools/list"
+        or (method == "tools/call" and params.get("name") == RUN_CODE_TOOL_NAME)
+    ):
+        return await handle_code_mode(
+            request,
+            current_user,
+            mcp,
+            auth_headers,
+            request_id,
+            method,
+            params,
+            read_all_tools_fn=_read_all_tools,
+            http_client_fn=_get_mcp_http_client,
+        )
 
     # Tool calls stream, with heartbeats, so long ones aren't cut off as idle.
     if method == "tools/call":

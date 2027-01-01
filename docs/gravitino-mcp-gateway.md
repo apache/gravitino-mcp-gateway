@@ -120,6 +120,7 @@ The main settings are:
 | `DATABASE_MIGRATION_MODE` | `verify` requires the installed release's schema revision before startup and is the default in production. `auto` applies pending migrations at startup and is the default outside production. In `auto` mode, replicas that start together take a lock in MySQL, MariaDB or PostgreSQL, so only one migrates. SQLite serves one gateway process. |
 | `UPSTREAM_TLS_VERIFY` | `true`, `false`, or the path of a CA bundle, for MCP servers and their authorization servers with private certificates. For an identity provider with a private certificate, set `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` to a bundle that includes its CA. |
 | `MCP_TOOL_FILTERS` | The tools each MCP server exposes. See [Tool filters](#tool-filters). |
+| `CODE_MODE_ENABLED` | Opt-in Code mode exposing a single `run_code` tool, off by default. See [Code mode](#code-mode). |
 | `MCP_TOOL_CALL_TIMEOUT` | Seconds a tool call may take, 1200 by default. |
 | `MCP_FORWARD_HEADERS` | Headers of the caller's that the gateway passes on to MCP servers, such as an API key a server needs. Comma-separated. Headers the gateway sets itself, such as `Authorization` and `Cookie`, can't be listed. |
 | `AUDIT_LOG_RESPONSES`, `AUDIT_RETENTION_DAYS` | Whether the audit log keeps responses, off by default, and how many days it keeps calls, 90 by default; 0 keeps them for ever. |
@@ -385,6 +386,26 @@ available:
 ```text
 MCP_TOOL_FILTERS={"gravitino": ["get_", "list_", "load_", "metadata_"], "trino": ["query_"]}
 ```
+
+### Code mode
+
+Code mode is off by default (`CODE_MODE_ENABLED=false`), keeping each server's normal `tools/list`
+response. When `CODE_MODE_ENABLED=true`, `tools/list` returns a single `run_code` tool whose
+description contains a typed JavaScript interface (`mcp.<toolName>(args)`) generated from the tools
+the caller is authorized to use.
+
+Client-submitted scripts run in an isolated Node.js (`--permission` + `vm`) sandbox with no access
+to the host filesystem, environment variables, process APIs, or network. Every `mcp.<toolName>()`
+call is routed through the gateway's normal tool filter, upstream auth, and audit log.
+
+Per-run limits can be configured with:
+
+- `CODE_MODE_TIMEOUT_SECONDS` (default `30.0`): wall-clock execution timeout.
+- `CODE_MODE_CPU_SECONDS` (default `5`): CPU time limit per run.
+- `CODE_MODE_MEMORY_MB` (default `64`): V8 heap memory limit in MiB.
+- `CODE_MODE_MAX_TOOL_CALLS` (default `20`): maximum upstream tool calls per `run_code` execution.
+- `CODE_MODE_MAX_OUTPUT_BYTES` (default `1048576`): maximum serialized output size in bytes.
+- `CODE_MODE_NODE_BIN`: optional path to the `node` binary (defaults to `node` on `PATH`).
 
 ## Review access requests
 
